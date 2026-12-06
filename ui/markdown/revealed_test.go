@@ -229,3 +229,44 @@ func TestRevealedOtherElement(t *testing.T) {
 		t.Errorf("Revealed of a box %v, of no element %v", box, zero)
 	}
 }
+
+func TestRevealSkipsStepWhenReduceMotionOrInstant(t *testing.T) {
+	for _, mode := range []string{"reduce_motion_os", "override_true", "override_false_over_os_true"} {
+		t.Run(mode, func(t *testing.T) {
+			m := &revealChat{o: &Options{Reveal: &Reveal{Unit: ByWord, Fade: 300 * time.Millisecond}}}
+			var override *bool
+			tt := ui.NewTester(func(c *ui.Context) {
+				if override != nil {
+					c.SetReduceMotionOverride(override)
+				}
+				m.view(c)
+			}, 600, 400)
+			switch mode {
+			case "reduce_motion_os":
+				tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+			case "override_true":
+				v := true
+				override = &v
+				tt.SetPreferences(ui.Preferences{ReduceMotion: false, TextScale: 1})
+			case "override_false_over_os_true":
+				v := false
+				override = &v
+				tt.SetPreferences(ui.Preferences{ReduceMotion: true, TextScale: 1})
+			}
+			m.text = strings.Repeat("word ", 50)
+			tt.Frame()
+			if mode == "override_false_over_os_true" {
+				if !tt.FramePending() {
+					t.Fatalf("expected streaming reveal animation when override=false")
+				}
+			} else {
+				if tt.FramePending() {
+					t.Fatalf("expected no FramePending when ReduceMotion is active")
+				}
+				if shows(tt) != strings.TrimSpace(m.text) {
+					t.Fatalf("expected full text immediately, got %q", shows(tt))
+				}
+			}
+		})
+	}
+}

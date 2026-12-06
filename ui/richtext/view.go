@@ -320,13 +320,6 @@ func build(c *ui.Context, doc *Document, options []EditorOptions, styled bool) u
 	if styled {
 		e.FocusRing(false)
 	}
-	if focused && !v.opts.ReadOnly {
-		// The caret blinks for half a minute after the last change.
-		const blink = 530 * time.Millisecond
-		if phase := c.Now().Sub(v.blinkStart); phase < 30*time.Second {
-			c.After(blink - phase%blink)
-		}
-	}
 	return e
 }
 

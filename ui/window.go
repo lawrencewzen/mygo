@@ -128,13 +128,14 @@ type windowHost struct {
 	// its place, and gpuSince when the renderer was made. After a failure,
 	// retryAt is when a frame makes another, and backoff how long the next
 	// failure waits.
-	gpuTried bool
-	onGPU    bool
-	degraded bool
-	gpuSince time.Time
-	retryAt  time.Time
-	backoff  time.Duration
-	soft     raster.Renderer
+	gpuTried       bool
+	onGPU          bool
+	degraded       bool
+	gpuSince       time.Time
+	retryAt        time.Time
+	backoff        time.Duration
+	occludedTestAt time.Time
+	soft           raster.Renderer
 	last     *scene.Scene
 	// lastFrame is when the last frame was presented.
 	lastFrame time.Time
@@ -449,6 +450,16 @@ const frameIdle = 2 * time.Second
 
 func (h *windowHost) refreshRate() float32 { return float32(h.conn.Surface.RefreshRate()) }
 
+type occlusionTester interface {
+	Occluded() bool
+	ClearOccluded()
+	TestOccluded() bool
+}
+
+type dxgiOccludableSurface interface {
+	SetDXGIOccluded(bool)
+}
+
 // occluded reports whether nothing of the window shows: never before its
 // first frame reached the surface, which a window made hidden waits for
 // to become ready to show (OnReadyToShow), though it shows nothing yet.
@@ -457,7 +468,21 @@ func (h *windowHost) occluded() bool {
 		return false
 	}
 	s, ok := h.conn.Surface.(platform.OccludableSurface)
-	return ok && s.Occluded()
+	if !ok || !s.Occluded() {
+		return false
+	}
+	if ot, ok := h.gpu.(occlusionTester); ok && ot.Occluded() {
+		if now := time.Now(); now.Sub(h.occludedTestAt) >= 250*time.Millisecond {
+			h.occludedTestAt = now
+			if !ot.TestOccluded() {
+				if so, ok := h.conn.Surface.(dxgiOccludableSurface); ok {
+					so.SetDXGIOccluded(false)
+				}
+				return s.Occluded()
+			}
+		}
+	}
+	return true
 }
 
 func (h *windowHost) size() (float32, float32, float32) {
@@ -609,6 +634,11 @@ func (h *windowHost) render(s *scene.Scene) bool {
 		g := h.gpu
 		err := g.Render(s)
 		if err == nil {
+			if ot, ok := g.(occlusionTester); ok {
+				if so, ok := h.conn.Surface.(dxgiOccludableSurface); ok {
+					so.SetDXGIOccluded(ot.Occluded())
+				}
+			}
 			return true
 		}
 		log.Printf("mygo: drawing without the GPU: %v", err)

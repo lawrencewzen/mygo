@@ -322,7 +322,9 @@ func (r *Renderer) presentAside() {
 		if failed(hr) {
 			return fmt.Errorf("d3d11: present failed: %#x", uint32(hr))
 		}
-		r.held = r.ctx1 != 0 && uint32(hr) != dxgiStatusOccluded
+		occluded := uint32(hr) == dxgiStatusOccluded
+		r.occluded = occluded
+		r.held = r.ctx1 != 0 && !occluded
 		return nil
 	})
 }

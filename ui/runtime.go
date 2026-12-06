@@ -515,6 +515,12 @@ type engine struct {
 	partTransient uint64
 	transient     bool
 	partOps       []scene.Op
+	partGlyphs    []scene.Glyph
+	partStops     []scene.Stop
+	partEffects   []scene.EffectOp
+	partWide      []scene.WideColors
+	partWords     []uint32
+	partWideMap   []uint16
 	partPaints    int
 	noParts       bool
 	paceEvery     int
@@ -587,8 +593,9 @@ type engine struct {
 	dark        bool
 	darkKnown   bool
 	// prefs are the desktop's preferences, read once until they change.
-	prefs      Preferences
-	prefsKnown bool
+	prefs                Preferences
+	prefsKnown           bool
+	reduceMotionOverride int8 // 0=follow OS, 1=force false, 2=force true
 	// lang is the language the app shows, read as each frame starts.
 	lang string
 	// fmtRegion and fmtLocale are the formats the controls write dates

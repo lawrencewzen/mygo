@@ -180,6 +180,7 @@ type surface struct {
 	// (drawHidden). revealing tells that the window, cloaked, waits for
 	// DWM to compose the first frame that showed in it (reveal).
 	drawn, cloaked, hiddenFrame, revealing bool
+	dxgiOccluded                           bool
 
 	// bg is the content's background (SetBackground), and bgBrush a brush
 	// of it while it is opaque, which fills what the window shows beyond
@@ -444,9 +445,11 @@ func (s *surface) drawNow() {
 }
 
 // Occluded reports whether nothing of the window shows on screen: while it
-// is minimized. Windows covered by others, or on another virtual desktop,
-// show.
-func (s *surface) Occluded() bool { return s.w.state == sizeMinimized }
+// is minimized or DXGI reported DXGI_STATUS_OCCLUDED.
+func (s *surface) Occluded() bool { return s.w.state == sizeMinimized || s.dxgiOccluded }
+
+// SetDXGIOccluded records whether DXGI reported DXGI_STATUS_OCCLUDED.
+func (s *surface) SetDXGIOccluded(occluded bool) { s.dxgiOccluded = occluded }
 
 // RefreshRate returns the refresh rate of the monitor showing the window,
 // in its current display mode.
@@ -785,6 +788,7 @@ func (s *surface) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, bool
 	}
 	switch m {
 	case wmPaint:
+		s.dxgiOccluded = false
 		var ps paintStruct
 		dc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 		s.paintDC = dc
@@ -801,6 +805,7 @@ func (s *surface) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, bool
 	case wmEraseBkgnd:
 		return 1, true
 	case wmSize:
+		s.dxgiOccluded = false
 		if s.layer != nil {
 			// The web views keep their place in DIPs, in other pixels after
 			// a change of DPI.

@@ -67,13 +67,62 @@ func (p Preferences) AnyHover() bool { return !p.NoAnyHover }
 // A frame follows their changes.
 func (c *context) Preferences() Preferences { return c.rt.preferences() }
 
+// SetReduceMotionOverride overrides the desktop's ReduceMotion setting for
+// this engine: nil follows the OS setting, false forces animations on, and true
+// forces reduced motion.
+func (c *Context) SetReduceMotionOverride(override *bool) {
+	rt := c.runtime()
+	if rt == nil {
+		return
+	}
+	var next int8
+	if override != nil {
+		if *override {
+			next = 2
+		} else {
+			next = 1
+		}
+	}
+	if rt.reduceMotionOverride != next {
+		rt.reduceMotionOverride = next
+		rt.prefsKnown = false
+		rt.themeOK = false
+	}
+}
+
+// ReduceMotionOverride returns the current ReduceMotion override, or nil when
+// following the desktop's setting.
+func (c *Context) ReduceMotionOverride() *bool {
+	rt := c.runtime()
+	if rt == nil {
+		return nil
+	}
+	switch rt.reduceMotionOverride {
+	case 1:
+		v := false
+		return &v
+	case 2:
+		v := true
+		return &v
+	default:
+		return nil
+	}
+}
+
 // preferences returns the desktop's settings, read once until they change.
 func (rt *engine) preferences() Preferences {
 	if !rt.prefsKnown {
 		p := rt.host.preferences()
+		reduceMotion := p.ReduceMotion
+		switch rt.reduceMotionOverride {
+		case 1:
+			reduceMotion = false
+		case 2:
+			reduceMotion = true
+		}
 		rt.prefs = Preferences{
 			Accent:             Color{R: p.Accent.R, G: p.Accent.G, B: p.Accent.B, A: p.Accent.A},
-			ReduceMotion:       p.ReduceMotion,
+			ReduceMotion:       reduceMotion,
 			ReduceTransparency: p.ReduceTransparency,
 			HighContrast:       p.HighContrast,
 			TextScale:          float32(p.TextScale),

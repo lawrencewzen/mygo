@@ -78,10 +78,14 @@ func (v *view) paint(p *ui.Painter, r ui.Rect) {
 	}
 	if focused && !v.opts.ReadOnly && a == z {
 		const blink = 530 * time.Millisecond
-		if phase := p.Now().Sub(v.blinkStart); (phase/blink)%2 == 0 || phase < 0 {
+		phase := p.Now().Sub(v.blinkStart)
+		if (phase/blink)%2 == 0 || phase < 0 {
 			cx, cy, ch := v.caretAt(v.caret, v.composeCaret, v.affinity)
 			scale := p.Scale()
 			p.Fill(ui.Rect{X: ox + cx, Y: oy + float32(cy-v.scroll), W: max(1/scale, 1), H: ch}, look.Caret, 0)
+		}
+		if phase < 30*time.Second {
+			p.After(blink - phase%blink)
 		}
 	}
 	// The scroll bar while the pointer is over the editor or drags its

@@ -573,6 +573,9 @@ func (w *window) message(m uint32, wp, lp uintptr) (uintptr, bool) {
 	case wmActivate:
 		if loword(wp) != waInactive {
 			w.flyoutLeft = false
+			if w.surface != nil {
+				w.surface.dxgiOccluded = false
+			}
 		}
 		if w.caption != nil {
 			w.caption.activate(loword(wp) != waInactive || w.keepsActive())

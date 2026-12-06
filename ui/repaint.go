@@ -140,6 +140,110 @@ func (rt *engine) repaintParts() bool {
 	ops = append(ops, s.Ops[last:n]...)
 	clear(s.Ops)
 	rt.partOps, s.Ops = s.Ops[:0], ops
+	rt.compactParts(s)
 	rt.finishSpills()
 	return true
+}
+
+// compactParts rebuilds s's auxiliary tables (Glyphs, Stops, Effects, Wide,
+// Words) from the live operations in s.Ops so that repeated repaintParts frames
+// do not accumulate dead entries from replaced parts.
+func (rt *engine) compactParts(s *scene.Scene) {
+	glyphs := rt.partGlyphs[:0]
+	stops := rt.partStops[:0]
+	effects := rt.partEffects[:0]
+	wide := rt.partWide[:0]
+	words := rt.partWords[:0]
+
+	var wideMap []uint16
+	hasWide := len(s.Wide) > 0
+	if hasWide {
+		wideMap = rt.partWideMap
+		if cap(wideMap) < len(s.Wide) {
+			wideMap = make([]uint16, len(s.Wide))
+		} else {
+			wideMap = wideMap[:len(s.Wide)]
+			clear(wideMap)
+		}
+	}
+	remapWide := func(w uint16) uint16 {
+		if w == 0 || int(w) > len(s.Wide) {
+			return 0
+		}
+		if m := wideMap[w-1]; m != 0 {
+			return m
+		}
+		wide = append(wide, s.Wide[w-1])
+		m := uint16(len(wide))
+		wideMap[w-1] = m
+		return m
+	}
+
+	for i := range s.Ops {
+		op := &s.Ops[i]
+		switch op.Kind {
+		case scene.OpGlyphs:
+			if op.End > op.Start {
+				start := int32(len(glyphs))
+				glyphs = append(glyphs, s.Glyphs[op.Start:op.End]...)
+				if hasWide {
+					for j := start; j < int32(len(glyphs)); j++ {
+						if glyphs[j].Wide != 0 {
+							glyphs[j].Wide = remapWide(glyphs[j].Wide)
+						}
+					}
+				}
+				op.Start, op.End = start, int32(len(glyphs))
+			}
+		case scene.OpEffect:
+			if int(op.Start) < len(s.Effects) {
+				fx := s.Effects[op.Start]
+				if fx.Glyphs[1] > fx.Glyphs[0] {
+					start := int32(len(glyphs))
+					glyphs = append(glyphs, s.Glyphs[fx.Glyphs[0]:fx.Glyphs[1]]...)
+					if hasWide {
+						for j := start; j < int32(len(glyphs)); j++ {
+							if glyphs[j].Wide != 0 {
+								glyphs[j].Wide = remapWide(glyphs[j].Wide)
+							}
+						}
+					}
+					fx.Glyphs = [2]int32{start, int32(len(glyphs))}
+				}
+				if len(fx.Uniforms) > 0 {
+					at := len(words)
+					words = append(words, fx.Uniforms...)
+					fx.Uniforms = words[at : at+len(fx.Uniforms) : at+len(fx.Uniforms)]
+				}
+				if len(fx.WideUniforms) > 0 {
+					at := len(words)
+					words = append(words, fx.WideUniforms...)
+					fx.WideUniforms = words[at : at+len(fx.WideUniforms) : at+len(fx.WideUniforms)]
+				}
+				if len(fx.Instances) > 0 {
+					at := len(words)
+					words = append(words, fx.Instances...)
+					fx.Instances = words[at : at+len(fx.Instances) : at+len(fx.Instances)]
+				}
+				op.Start = int32(len(effects))
+				effects = append(effects, fx)
+			}
+		}
+		if op.Paint.HasStops() && op.Stops[1] > op.Stops[0] {
+			start := int32(len(stops))
+			stops = append(stops, s.Stops[op.Stops[0]:op.Stops[1]]...)
+			op.Stops = [2]int32{start, int32(len(stops))}
+		}
+		if op.Wide != 0 && hasWide {
+			op.Wide = remapWide(op.Wide)
+		}
+	}
+
+	clear(s.Effects)
+	rt.partGlyphs, s.Glyphs = s.Glyphs[:0], glyphs
+	rt.partStops, s.Stops = s.Stops[:0], stops
+	rt.partEffects, s.Effects = s.Effects[:0], effects
+	rt.partWide, s.Wide = s.Wide[:0], wide
+	rt.partWords, s.Words = s.Words[:0], words
+	rt.partWideMap = wideMap[:0]
 }

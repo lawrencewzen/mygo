@@ -353,6 +353,7 @@ type Renderer struct {
 	aside              string
 	asideEnded         chan struct{}
 	putOff             bool
+	occluded           bool
 	afterAside         string
 	asideDone          string
 	readingPeriod      bool
@@ -401,11 +402,12 @@ type Renderer struct {
 	// stopsSRV the scene drawn's view of it, 0 for none; blurred are the
 	// textures of the images the frame draws blurred, the first used of
 	// them, and blurTmp the textures their passes go through.
-	stops    texture
-	stopsSRV uintptr
-	blurred  []texture
-	used     int
-	blurTmp  [2]texture
+	stops     texture
+	stopsSRV  uintptr
+	blurred   []texture
+	used      int
+	blurTmp   [2]texture
+	blurCache map[blurKey]*blurEntry
 
 	b gpu.Builder
 
@@ -855,6 +857,12 @@ func (r *Renderer) Release() {
 		free(&t.tex)
 	}
 	r.blurred = nil
+	for _, entry := range r.blurCache {
+		free(&entry.tex.rtv)
+		free(&entry.tex.srv)
+		free(&entry.tex.tex)
+	}
+	r.blurCache = nil
 	for _, t := range []*texture{&r.grab, &r.backdrop[0], &r.backdrop[1], &r.blurTmp[0], &r.blurTmp[1], &r.stops} {
 		free(&t.rtv)
 		free(&t.srv)
@@ -1078,6 +1086,16 @@ func (r *Renderer) drawFrame(s *scene.Scene) (bool, error) {
 	defer r.releaseShared()
 	r.frame++
 	r.used = 0
+	if r.frame%60 == 0 && len(r.blurCache) > 0 {
+		for k, entry := range r.blurCache {
+			if r.frame-entry.lastFrame > 120 {
+				free(&entry.tex.rtv)
+				free(&entry.tex.srv)
+				free(&entry.tex.tex)
+				delete(r.blurCache, k)
+			}
+		}
+	}
 	if err := r.resize(s.Width, s.Height); err != nil {
 		return false, err
 	}
@@ -1528,15 +1546,37 @@ func (r *Renderer) syncStops(b *gpu.Builder) error {
 	return nil
 }
 
+type blurKey struct {
+	imgID  uint64
+	area   image.Rectangle
+	down   int
+	sigma  float32
+	radius int
+}
+
+type blurEntry struct {
+	tex       texture
+	ver       uint64
+	lastFrame uint64
+}
+
 // blurImage computes the area of img that bk says blurred
-// (gpu.Builder.BlurredImage) into a texture of the frame's own, as
-// internal/raster computes it, and returns its view, or 0. drawScene sets
+// (gpu.Builder.BlurredImage) into a cached texture keyed by image ID, version,
+// source area, and blur parameters, returning its view or 0. drawScene sets
 // again the state its passes change.
 func (r *Renderer) blurImage(img *scene.Image, bk scene.Backdrop) uintptr {
 	src := r.imageView(img)
 	w, h := bk.Size()
 	if src == 0 || w <= 0 || h <= 0 {
 		return 0
+	}
+	key := blurKey{imgID: img.ID(), area: bk.Area, down: bk.Down, sigma: bk.Sigma, radius: bk.Radius}
+	ver := img.Version()
+	if r.blurCache != nil {
+		if entry, ok := r.blurCache[key]; ok && entry.ver == ver && entry.tex.tex != 0 && entry.tex.w == w && entry.tex.h == h {
+			entry.lastFrame = r.frame
+			return entry.tex.srv
+		}
 	}
 	for i := range r.blurTmp {
 		if t := &r.blurTmp[i]; t.w < w || t.h < h {
@@ -1545,16 +1585,22 @@ func (r *Renderer) blurImage(img *scene.Image, bk scene.Backdrop) uintptr {
 			}
 		}
 	}
-	if r.used == len(r.blurred) {
-		r.blurred = append(r.blurred, texture{})
+	if r.blurCache == nil {
+		r.blurCache = make(map[blurKey]*blurEntry)
 	}
-	out := &r.blurred[r.used]
-	r.used++
+	entry := r.blurCache[key]
+	if entry == nil {
+		entry = &blurEntry{}
+		r.blurCache[key] = entry
+	}
+	out := &entry.tex
 	if out.tex == 0 || out.w != w || out.h != h {
 		if r.newTarget(out, w, h, true) != nil {
 			return 0
 		}
 	}
+	entry.ver = ver
+	entry.lastFrame = r.frame
 	ctx := r.ctx
 	// No texture drawn into may be bound for reading.
 	var none [5]uintptr
@@ -1848,8 +1894,30 @@ func (r *Renderer) refreshed() {
 }
 
 // dxgiStatusOccluded is DXGI_STATUS_OCCLUDED, which Present returns, as a
-// success, when the window shows nowhere.
-const dxgiStatusOccluded = 0x087A0001
+// success, when the window shows nowhere. dxgiPresentTest is DXGI_PRESENT_TEST.
+const (
+	dxgiStatusOccluded = 0x087A0001
+	dxgiPresentTest    = 0x00000001
+)
+
+// Occluded reports whether the last Present returned DXGI_STATUS_OCCLUDED.
+func (r *Renderer) Occluded() bool { return r.occluded }
+
+// ClearOccluded clears the DXGI occlusion state.
+func (r *Renderer) ClearOccluded() { r.occluded = false }
+
+// TestOccluded probes DXGI with DXGI_PRESENT_TEST when occluded and returns
+// whether the swap chain is still occluded.
+func (r *Renderer) TestOccluded() bool {
+	if !r.occluded || r.swapChain == 0 {
+		return r.occluded
+	}
+	hr := presentCall(r.swapChain, 0, dxgiPresentTest, nil)
+	if uint32(hr) != dxgiStatusOccluded {
+		r.occluded = false
+	}
+	return r.occluded
+}
 
 // present shows the back buffer, after sync vertical blanks, once the
 // screen has room for it: what the frame drew, when it drew in part, and
@@ -1884,7 +1952,9 @@ func (r *Renderer) show(sync uintptr) error {
 	// A frame presented while the window shows nowhere, as the first of a
 	// window made hidden, may not be what the window shows once it does:
 	// the next frame draws whole.
-	r.held = r.ctx1 != 0 && uint32(hr) != dxgiStatusOccluded
+	occluded := uint32(hr) == dxgiStatusOccluded
+	r.occluded = occluded
+	r.held = r.ctx1 != 0 && !occluded
 	if r.gaveUp && !r.resizing && r.refused == 0 {
 		// DXGI took a frame at once, the swap chain settled: frames
 		// present uncapped again (uncapped.go).

@@ -550,13 +550,13 @@ func TestRepaintPartsWhole(t *testing.T) {
 		coreBox(c).Size(190, 90).Draw(func(p *Painter, r Rect) {
 			p.AnimationFrame()
 			for i := range k {
-				p.Text(r.X+float32(i%40)*4, r.Y+10+float32(i/40), "x", 6, RGB(0, 0, 0))
+				p.Text(r.X+float32(i%40)*4, r.Y+10+float32((i/40)%80), "x", 6, RGB(0, 0, 0))
 			}
 			k += 600
 		})
 	})
 	whole := 0
-	for range 10 {
+	for range 60 {
 		p := tt.rt.partPaints
 		tt.frame(8 * time.Millisecond)
 		if tt.rt.partPaints == p {

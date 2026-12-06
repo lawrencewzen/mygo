@@ -82,8 +82,12 @@ func (rs *revealState) step(c *ui.Context, src string, streaming bool, r *Reveal
 	edited := rs.shown > len(src) || !strings.HasPrefix(src, rs.src[:rs.shown])
 	pending := rs.revealing && rs.shown < len(rs.src) && !edited
 	rs.src = src
-	if !streaming && !pending || r.Unit == AtOnce || edited {
+	instant := c.Instant() || c.Preferences().ReduceMotion
+	if instant || !streaming && !pending || r.Unit == AtOnce || edited {
 		rs.shown, rs.last, rs.revealing = len(src), now, streaming
+		if instant || r.Unit == AtOnce {
+			rs.marks = rs.marks[:0]
+		}
 		return rs.shown, false
 	}
 	rs.revealing = true

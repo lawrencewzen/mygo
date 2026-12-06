@@ -3,6 +3,7 @@ package scene
 import (
 	"image"
 	"math"
+	"slices"
 )
 
 // A Differ finds where the successive scenes of a window differ, so that a
@@ -55,6 +56,7 @@ type Differ struct {
 	// pre and suf are how many ops the scenes Diff compared last share at
 	// their starts and ends, n and m how many each has (see Match).
 	pre, suf, n, m int
+	diffed         bool
 }
 
 // atlasMark is the state of an atlas a scene drew from.
@@ -84,7 +86,7 @@ func (m *atlasMark) set(a *Atlas) {
 }
 
 // Invalidate makes the next Diff find that everything changed.
-func (d *Differ) Invalidate() { d.valid = false }
+func (d *Differ) Invalidate() { d.valid, d.diffed = false, false }
 
 // Diff compares s with the last scene Remember kept, and returns the
 // rectangles where they differ, at most eight, apart from each other, or
@@ -117,6 +119,7 @@ func (d *Differ) Diff(s *Scene) ([]image.Rectangle, bool) {
 		suf++
 	}
 	d.pre, d.suf, d.n, d.m = pre, suf, n, m
+	d.diffed = true
 	d.damage = d.damage[:0]
 	if n == m {
 		for k := pre; k < n-suf; k++ {
@@ -288,6 +291,10 @@ func (d *Differ) sameGlyphs(ga []Glyph, s *Scene, gb []Glyph, maskRects, colorRe
 	if len(ga) != len(gb) {
 		return false
 	}
+	noAtlasChanges := len(maskRects) == 0 && len(colorRects) == 0
+	if noAtlasChanges && !d.Wide {
+		return slices.Equal(ga, gb)
+	}
 	for k := range gb {
 		g := &gb[k]
 		if x := ga[k]; x != *g {
@@ -298,6 +305,9 @@ func (d *Differ) sameGlyphs(ga []Glyph, s *Scene, gb []Glyph, maskRects, colorRe
 			}
 		} else if d.Wide && g.Wide != 0 && !d.sameWide(g.Wide, s, g.Wide) {
 			return false
+		}
+		if noAtlasChanges {
+			continue
 		}
 		rects := maskRects
 		if g.Colored {
@@ -341,7 +351,12 @@ func (d *Differ) opBounds(s *Scene, out []image.Rectangle) []image.Rectangle {
 	clip := image.Rect(0, 0, s.Width, s.Height)
 	d.clips, d.pushes = d.clips[:0], d.pushes[:0]
 	d.corners.Reset()
-	d.encloses2 = append(d.encloses2[:0], make([]bool, len(s.Ops))...)
+	if cap(d.encloses2) < len(s.Ops) {
+		d.encloses2 = make([]bool, len(s.Ops))
+	} else {
+		d.encloses2 = d.encloses2[:len(s.Ops)]
+		clear(d.encloses2)
+	}
 	reach := func(m Affine) float32 {
 		if m.Set {
 			return d.Reach + 3
@@ -439,54 +454,78 @@ func outset(rc Rect, d float32) image.Rectangle {
 // Remember keeps what Diff needs of s, which Diff was given last, to
 // compare the next scene with.
 func (d *Differ) Remember(s *Scene) {
+	steady := d.diffed && d.valid && s.Width == d.w && s.Height == d.h &&
+		s.Clear == d.clear && s.Text == d.text && len(s.Ops) == len(d.ops) && d.pre == len(s.Ops)
+	preCopy := 0
+	if d.diffed && d.valid && s.Width == d.w && s.Height == d.h &&
+		s.Clear == d.clear && s.Text == d.text && len(s.Ops) == len(d.ops) && d.pre > 0 {
+		preCopy = d.pre
+	}
+	d.diffed = false
 	d.valid = true
 	d.w, d.h = s.Width, s.Height
 	d.clear, d.text = s.Clear, s.Text
-	if len(d.ops) > len(s.Ops) {
-		clear(d.ops[len(s.Ops):])
-	}
-	d.ops = append(d.ops[:0], s.Ops...)
-	d.glyphs = append(d.glyphs[:0], s.Glyphs...)
-	d.stops = append(d.stops[:0], s.Stops...)
-	d.wide = d.wide[:0]
-	if d.Wide {
-		d.wide = append(d.wide, s.Wide...)
-	}
-	if len(d.effects) > len(s.Effects) {
-		clear(d.effects[len(s.Effects):])
-	}
-	d.effects = append(d.effects[:0], s.Effects...)
-	// The uniforms' and the quads' words, which the scene reuses next
-	// frame (Words), kept apart.
-	d.words = d.words[:0]
-	for i := range d.effects {
-		d.words = append(d.words, d.effects[i].Uniforms...)
-		d.words = append(d.words, d.effects[i].WideUniforms...)
-		d.words = append(d.words, d.effects[i].Instances...)
-	}
-	at := 0
-	for i := range d.effects {
-		fx := &d.effects[i]
-		n, w, q := len(fx.Uniforms), len(fx.WideUniforms), len(fx.Instances)
-		fx.Uniforms = d.words[at : at+n : at+n]
-		if fx.WideUniforms != nil {
-			fx.WideUniforms = d.words[at+n : at+n+w : at+n+w]
+	if !steady {
+		if preCopy > 0 {
+			copy(d.ops[preCopy:], s.Ops[preCopy:])
+		} else {
+			if len(d.ops) > len(s.Ops) {
+				clear(d.ops[len(s.Ops):])
+			}
+			d.ops = append(d.ops[:0], s.Ops...)
 		}
-		if fx.Instances != nil {
-			fx.Instances = d.words[at+n+w : at+n+w+q : at+n+w+q]
+		d.glyphs = append(d.glyphs[:0], s.Glyphs...)
+		d.stops = append(d.stops[:0], s.Stops...)
+		d.wide = d.wide[:0]
+		if d.Wide {
+			d.wide = append(d.wide, s.Wide...)
 		}
-		at += n + w + q
+		if len(d.effects) > len(s.Effects) {
+			clear(d.effects[len(s.Effects):])
+		}
+		d.effects = append(d.effects[:0], s.Effects...)
+		// The uniforms' and the quads' words, which the scene reuses next
+		// frame (Words), kept apart.
+		d.words = d.words[:0]
+		for i := range d.effects {
+			d.words = append(d.words, d.effects[i].Uniforms...)
+			d.words = append(d.words, d.effects[i].WideUniforms...)
+			d.words = append(d.words, d.effects[i].Instances...)
+		}
+		at := 0
+		for i := range d.effects {
+			fx := &d.effects[i]
+			n, w, q := len(fx.Uniforms), len(fx.WideUniforms), len(fx.Instances)
+			fx.Uniforms = d.words[at : at+n : at+n]
+			if fx.WideUniforms != nil {
+				fx.WideUniforms = d.words[at+n : at+n+w : at+n+w]
+			}
+			if fx.Instances != nil {
+				fx.Instances = d.words[at+n+w : at+n+w+q : at+n+w+q]
+			}
+			at += n + w + q
+		}
+		if preCopy > 0 {
+			for i := preCopy; i < len(s.Ops); i++ {
+				v := uint64(0)
+				if img := s.Ops[i].Image; img != nil {
+					v = img.Version()
+				}
+				d.versions[i] = v
+			}
+		} else {
+			d.versions = d.versions[:0]
+			for i := range s.Ops {
+				v := uint64(0)
+				if img := s.Ops[i].Image; img != nil {
+					v = img.Version()
+				}
+				d.versions = append(d.versions, v)
+			}
+		}
 	}
 	d.bounds, d.next = d.next, d.bounds
 	d.encloses, d.encloses2 = d.encloses2, d.encloses
-	d.versions = d.versions[:0]
-	for i := range s.Ops {
-		v := uint64(0)
-		if img := s.Ops[i].Image; img != nil {
-			v = img.Version()
-		}
-		d.versions = append(d.versions, v)
-	}
 	d.mask.set(s.MaskAtlas)
 	d.color.set(s.ColorAtlas)
 }
