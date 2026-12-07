@@ -87,6 +87,9 @@ func (c *Context) SetReduceMotionOverride(override *bool) {
 		rt.reduceMotionOverride = next
 		rt.prefsKnown = false
 		rt.themeOK = false
+		if !rt.inFrame {
+			rt.requestFrame()
+		}
 	}
 }
 

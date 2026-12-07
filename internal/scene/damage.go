@@ -95,6 +95,7 @@ func (d *Differ) Invalidate() { d.valid, d.diffed = false, false }
 // each operation of s draws as it goes (Bounds). The rectangles are valid
 // until the next Diff.
 func (d *Differ) Diff(s *Scene) ([]image.Rectangle, bool) {
+	d.diffed = false
 	d.next = d.opBounds(s, d.next[:0])
 	d.pre, d.suf, d.n, d.m = 0, 0, 0, len(s.Ops)
 	if !d.valid || s.Width != d.w || s.Height != d.h || s.Clear != d.clear || s.Text != d.text {
@@ -293,7 +294,12 @@ func (d *Differ) sameGlyphs(ga []Glyph, s *Scene, gb []Glyph, maskRects, colorRe
 	}
 	noAtlasChanges := len(maskRects) == 0 && len(colorRects) == 0
 	if noAtlasChanges && !d.Wide {
-		return slices.Equal(ga, gb)
+		if slices.Equal(ga, gb) {
+			return true
+		}
+		if len(s.Wide) == 0 && len(d.wide) == 0 {
+			return false
+		}
 	}
 	for k := range gb {
 		g := &gb[k]
@@ -466,14 +472,10 @@ func (d *Differ) Remember(s *Scene) {
 	d.w, d.h = s.Width, s.Height
 	d.clear, d.text = s.Clear, s.Text
 	if !steady {
-		if preCopy > 0 {
-			copy(d.ops[preCopy:], s.Ops[preCopy:])
-		} else {
-			if len(d.ops) > len(s.Ops) {
-				clear(d.ops[len(s.Ops):])
-			}
-			d.ops = append(d.ops[:0], s.Ops...)
+		if len(d.ops) > len(s.Ops) {
+			clear(d.ops[len(s.Ops):])
 		}
+		d.ops = append(d.ops[:0], s.Ops...)
 		d.glyphs = append(d.glyphs[:0], s.Glyphs...)
 		d.stops = append(d.stops[:0], s.Stops...)
 		d.wide = d.wide[:0]

@@ -436,7 +436,7 @@ func (p *Painter) element(e *node) {
 				p.drawIcon(e.svg, e.contentBox(), c, e.rotate)
 			}
 		case kindInput:
-			e.paintInput(p)
+			p.drawInput(e)
 		}
 	}
 	savedClip := p.clip

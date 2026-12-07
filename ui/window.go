@@ -128,14 +128,14 @@ type windowHost struct {
 	// its place, and gpuSince when the renderer was made. After a failure,
 	// retryAt is when a frame makes another, and backoff how long the next
 	// failure waits.
-	gpuTried       bool
-	onGPU          bool
-	degraded       bool
-	gpuSince       time.Time
-	retryAt        time.Time
-	backoff        time.Duration
-	occludedTestAt time.Time
-	soft           raster.Renderer
+	gpuTried     bool
+	onGPU        bool
+	degraded     bool
+	gpuSince     time.Time
+	retryAt      time.Time
+	backoff      time.Duration
+	occludeTimer *time.Timer
+	soft         raster.Renderer
 	last     *scene.Scene
 	// lastFrame is when the last frame was presented.
 	lastFrame time.Time
@@ -326,6 +326,7 @@ func (h *windowHost) event(ev platform.SurfaceEvent) bool {
 	if ev.Kind == platform.SurfaceRenew {
 		// The next frame makes the renderer again, for the surface's new
 		// native objects.
+		h.setDXGIOccluded(false)
 		if h.gpu != nil {
 			h.gpu.Release()
 			h.gpu = nil
@@ -338,6 +339,7 @@ func (h *windowHost) event(ev platform.SurfaceEvent) bool {
 		if ev.Kind == platform.SurfaceLowMemory {
 			// What the next frame makes again: the renderer's textures, its
 			// atlases and pipelines among them.
+			h.setDXGIOccluded(false)
 			if h.gpu != nil {
 				h.gpu.Release()
 				h.gpu = nil
@@ -349,6 +351,9 @@ func (h *windowHost) event(ev platform.SurfaceEvent) bool {
 			touchSystem(h.rt, ev)
 		}
 		return false
+	}
+	if ev.Kind == platform.SurfaceShown {
+		h.setDXGIOccluded(false)
 	}
 	if ev.Kind == platform.WebViewTabOut || ev.Kind == platform.WebViewKey {
 		i := slices.IndexFunc(h.placed, func(p platform.WebViewPlacement) bool { return p.WebView == ev.WebView })
@@ -460,6 +465,51 @@ type dxgiOccludableSurface interface {
 	SetDXGIOccluded(bool)
 }
 
+const dxgiOcclusionPoll = 300 * time.Millisecond
+
+func (h *windowHost) setDXGIOccluded(occluded bool) {
+	if so, ok := h.conn.Surface.(dxgiOccludableSurface); ok {
+		so.SetDXGIOccluded(occluded)
+	}
+	if !occluded {
+		if h.occludeTimer != nil {
+			h.occludeTimer.Stop()
+		}
+		if ot, ok := h.gpu.(occlusionTester); ok {
+			ot.ClearOccluded()
+		}
+		return
+	}
+	h.armOccludeProbe()
+}
+
+func (h *windowHost) armOccludeProbe() {
+	if h.detached || h.conn.Post == nil {
+		return
+	}
+	if h.occludeTimer == nil {
+		h.occludeTimer = time.AfterFunc(dxgiOcclusionPoll, func() { h.conn.Post(h.probeDXGIOcclusion) })
+	} else {
+		h.occludeTimer.Reset(dxgiOcclusionPoll)
+	}
+}
+
+func (h *windowHost) probeDXGIOcclusion() {
+	if h.detached || h.gpu == nil {
+		return
+	}
+	ot, ok := h.gpu.(occlusionTester)
+	if !ok || !ot.Occluded() {
+		return
+	}
+	if !ot.TestOccluded() {
+		h.setDXGIOccluded(false)
+		h.event(platform.SurfaceEvent{Kind: platform.SurfaceShown})
+		return
+	}
+	h.armOccludeProbe()
+}
+
 // occluded reports whether nothing of the window shows: never before its
 // first frame reached the surface, which a window made hidden waits for
 // to become ready to show (OnReadyToShow), though it shows nothing yet.
@@ -468,21 +518,7 @@ func (h *windowHost) occluded() bool {
 		return false
 	}
 	s, ok := h.conn.Surface.(platform.OccludableSurface)
-	if !ok || !s.Occluded() {
-		return false
-	}
-	if ot, ok := h.gpu.(occlusionTester); ok && ot.Occluded() {
-		if now := time.Now(); now.Sub(h.occludedTestAt) >= 250*time.Millisecond {
-			h.occludedTestAt = now
-			if !ot.TestOccluded() {
-				if so, ok := h.conn.Surface.(dxgiOccludableSurface); ok {
-					so.SetDXGIOccluded(false)
-				}
-				return s.Occluded()
-			}
-		}
-	}
-	return true
+	return ok && s.Occluded()
 }
 
 func (h *windowHost) size() (float32, float32, float32) {
@@ -521,6 +557,7 @@ func (h *windowHost) present(s *scene.Scene) {
 		h.makeGPU()
 	case due && h.degraded:
 		// Drawing in software since the GPU went away: is it back?
+		h.setDXGIOccluded(false)
 		h.gpu.Release()
 		h.gpu = nil
 		h.makeGPU()
@@ -634,14 +671,10 @@ func (h *windowHost) render(s *scene.Scene) bool {
 		g := h.gpu
 		err := g.Render(s)
 		if err == nil {
-			if ot, ok := g.(occlusionTester); ok {
-				if so, ok := h.conn.Surface.(dxgiOccludableSurface); ok {
-					so.SetDXGIOccluded(ot.Occluded())
-				}
-			}
 			return true
 		}
 		log.Printf("mygo: drawing without the GPU: %v", err)
+		h.setDXGIOccluded(false)
 		g.Release()
 		h.gpu = nil
 		if t, ok := g.(interface{ TimedOut() bool }); ok && t.TimedOut() {
@@ -681,19 +714,25 @@ func (h *windowHost) makeGPU() {
 	switch {
 	case err != nil:
 		log.Printf("mygo: drawing without the GPU: %v", err)
+		h.setDXGIOccluded(false)
 		if retry {
 			h.retryLater()
 		}
 		return
 	case r == nil:
+		h.setDXGIOccluded(false)
 		return
 	case !retry:
 		h.onGPU = !software(r)
+		if !h.onGPU {
+			h.setDXGIOccluded(false)
+		}
 	case h.onGPU && software(r):
 		if !h.degraded {
 			log.Print("mygo: drawing in software until the GPU is back")
 		}
 		h.degraded = true
+		h.setDXGIOccluded(false)
 		h.retryLater()
 	default:
 		if !software(r) {
@@ -706,6 +745,21 @@ func (h *windowHost) makeGPU() {
 	if p, ok := r.(interface{ SetPost(func(func())) }); ok && h.conn.Post != nil {
 		// Frames waiting for the display draw through the main thread.
 		p.SetPost(h.conn.Post)
+	}
+	if onP, ok := r.(interface{ SetOnPresent(func(bool)) }); ok {
+		onP.SetOnPresent(func(occluded bool) {
+			if h.detached || h.gpu != r {
+				return
+			}
+			was := false
+			if s, ok := h.conn.Surface.(platform.OccludableSurface); ok {
+				was = s.Occluded()
+			}
+			h.setDXGIOccluded(occluded)
+			if was && !occluded && h.rt.held {
+				h.event(platform.SurfaceEvent{Kind: platform.SurfaceShown})
+			}
+		})
 	}
 }
 
@@ -794,6 +848,7 @@ func (h *windowHost) detach() {
 	if h.idleTimer != nil {
 		h.idleTimer.Stop()
 	}
+	h.setDXGIOccluded(false)
 	h.rt.close()
 	h.soft.Release()
 	if h.gpu != nil {

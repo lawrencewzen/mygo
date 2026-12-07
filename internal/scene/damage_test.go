@@ -150,3 +150,89 @@ func TestDamageOfInstances(t *testing.T) {
 		t.Errorf("other data: damage %v, %v", damage, ok)
 	}
 }
+
+// TestDifferRememberAfterCompaction checks that Differ.Remember keeps all ops
+// in sync with compacted auxiliary tables when a shared prefix's Glyphs or
+// Stops offsets shift (as ui.compactParts does after ShaderFill/Text parts).
+func TestDifferRememberAfterCompaction(t *testing.T) {
+	fx := &Effect{Name: "shaderFill"}
+	// Frame 1: dead prefix entries in Glyphs/Stops before the live prefix ops,
+	// followed by a changing tail op.
+	f1 := &Scene{
+		Width: 200, Height: 200,
+		Glyphs: []Glyph{
+			{X: 999, Y: 999}, // dead glyph 0
+			{X: 10, Y: 20},   // live glyph 1 for prefix op 0
+			{X: 30, Y: 40},   // live glyph 2 for prefix op 1 (effect)
+		},
+		Stops: []Stop{
+			{Color: Color{A: 1}},          // dead stop 0
+			{Color: Color{R: 255, A: 255}}, // live stop 1
+			{Color: Color{B: 255, A: 255}, At: 1},
+		},
+		Effects: []EffectOp{
+			{Effect: fx, Glyphs: [2]int32{2, 3}},
+		},
+		Ops: []Op{
+			{Kind: OpGlyphs, Rect: Rect{X: 10, Y: 10, W: 20, H: 20}, Start: 1, End: 2, Paint: PaintLinearStops, Stops: [2]int32{1, 3}},
+			{Kind: OpEffect, Rect: Rect{X: 30, Y: 10, W: 20, H: 20}, Start: 0},
+			{Kind: OpFill, Rect: Rect{X: 100, Y: 100, W: 20, H: 20}, Color: Color{R: 255, A: 255}},
+		},
+	}
+	// Frame 2: compacted prefix (indices shifted to 0), tail op changed.
+	f2 := &Scene{
+		Width: 200, Height: 200,
+		Glyphs: []Glyph{
+			{X: 10, Y: 20},
+			{X: 30, Y: 40},
+		},
+		Stops: []Stop{
+			{Color: Color{R: 255, A: 255}},
+			{Color: Color{B: 255, A: 255}, At: 1},
+		},
+		Effects: []EffectOp{
+			{Effect: fx, Glyphs: [2]int32{1, 2}},
+		},
+		Ops: []Op{
+			{Kind: OpGlyphs, Rect: Rect{X: 10, Y: 10, W: 20, H: 20}, Start: 0, End: 1, Paint: PaintLinearStops, Stops: [2]int32{0, 2}},
+			{Kind: OpEffect, Rect: Rect{X: 30, Y: 10, W: 20, H: 20}, Start: 0},
+			{Kind: OpFill, Rect: Rect{X: 100, Y: 100, W: 20, H: 20}, Color: Color{G: 255, A: 255}},
+		},
+	}
+	// Frame 3: prefix unchanged (still compacted), tail op moved.
+	f3 := &Scene{
+		Width:  200,
+		Height: 200,
+		Glyphs: append([]Glyph(nil), f2.Glyphs...),
+		Stops:  append([]Stop(nil), f2.Stops...),
+		Effects: []EffectOp{
+			{Effect: fx, Glyphs: [2]int32{1, 2}},
+		},
+		Ops: []Op{
+			{Kind: OpGlyphs, Rect: Rect{X: 10, Y: 10, W: 20, H: 20}, Start: 0, End: 1, Paint: PaintLinearStops, Stops: [2]int32{0, 2}},
+			{Kind: OpEffect, Rect: Rect{X: 30, Y: 10, W: 20, H: 20}, Start: 0},
+			{Kind: OpFill, Rect: Rect{X: 140, Y: 100, W: 20, H: 20}, Color: Color{G: 255, A: 255}},
+		},
+	}
+
+	d := Differ{Reach: 1}
+	d.Diff(f1)
+	d.Remember(f1)
+
+	dmg2, ok := d.Diff(f2)
+	if !ok || len(dmg2) != 1 || !image.Rect(100, 100, 120, 120).In(dmg2[0]) {
+		t.Fatalf("frame 2 damage = %v, %v", dmg2, ok)
+	}
+	d.Remember(f2)
+
+	dmg3, ok := d.Diff(f3)
+	if !ok || len(dmg3) == 0 {
+		t.Fatalf("frame 3 damage = %v, %v", dmg3, ok)
+	}
+	for _, r := range dmg3 {
+		if r.Overlaps(image.Rect(10, 10, 50, 30)) {
+			t.Fatalf("frame 3 falsely damaged unchanged prefix: %v", dmg3)
+		}
+	}
+	d.Remember(f3)
+}

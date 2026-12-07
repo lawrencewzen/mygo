@@ -287,7 +287,7 @@ func (s *surface) RequestFrame() {
 // unpainted reports whether no WM_PAINT draws the window's next frame: a
 // window minimized gets none, nor does one hidden before its first frame.
 func (s *surface) unpainted() bool {
-	return s.Occluded() || !s.drawn && !s.w.IsVisible()
+	return s.w.state == sizeMinimized || !s.drawn && !s.w.IsVisible()
 }
 
 // The window of native UI is cloaked, which keeps it out of sight though
@@ -788,7 +788,6 @@ func (s *surface) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, bool
 	}
 	switch m {
 	case wmPaint:
-		s.dxgiOccluded = false
 		var ps paintStruct
 		dc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 		s.paintDC = dc
@@ -805,7 +804,6 @@ func (s *surface) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, bool
 	case wmEraseBkgnd:
 		return 1, true
 	case wmSize:
-		s.dxgiOccluded = false
 		if s.layer != nil {
 			// The web views keep their place in DIPs, in other pixels after
 			// a change of DPI.

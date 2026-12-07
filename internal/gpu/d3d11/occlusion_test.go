@@ -43,4 +43,33 @@ func TestDXGIOcclusionState(t *testing.T) {
 	if r.Occluded() {
 		t.Fatalf("expected Occluded() == false after ClearOccluded")
 	}
+
+	// TestOccluded must not call presentCall while goAside is active.
+	r.occluded = true
+	r.aside = "Present"
+	called := false
+	presentCall = func(sc, sync, flags uintptr, params *presentParameters) uintptr {
+		called = true
+		return 0
+	}
+	if !r.TestOccluded() || called {
+		t.Fatalf("TestOccluded called presentCall while aside=%q", r.aside)
+	}
+	r.aside = ""
+
+	// SetOnPresent fires on actual Present.
+	var got []bool
+	r.SetOnPresent(func(occ bool) { got = append(got, occ) })
+	ret = dxgiStatusOccluded
+	presentCall = func(sc, sync, flags uintptr, params *presentParameters) uintptr { return ret }
+	if err := r.show(0); err != nil {
+		t.Fatalf("show failed: %v", err)
+	}
+	ret = 0
+	if err := r.show(0); err != nil {
+		t.Fatalf("show failed: %v", err)
+	}
+	if len(got) != 2 || !got[0] || got[1] {
+		t.Fatalf("SetOnPresent got %v, want [true false]", got)
+	}
 }

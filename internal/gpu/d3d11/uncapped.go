@@ -325,6 +325,9 @@ func (r *Renderer) presentAside() {
 		occluded := uint32(hr) == dxgiStatusOccluded
 		r.occluded = occluded
 		r.held = r.ctx1 != 0 && !occluded
+		if r.onPresent != nil {
+			r.onPresent(occluded)
+		}
 		return nil
 	})
 }

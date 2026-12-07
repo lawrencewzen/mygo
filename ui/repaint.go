@@ -23,6 +23,7 @@ import "github.com/egoist/mygo/internal/scene"
 type paintPart struct {
 	e          *node
 	after      bool
+	input      bool
 	box        Rect
 	start, end int
 	painter    Painter
@@ -36,13 +37,28 @@ type paintPart struct {
 // draw calls e's Draw callback (DrawOver's when after) with box, noting
 // what it painted when it asks to be painted again (paintPart).
 func (p *Painter) draw(e *node, box Rect, after bool) {
-	fn := e.paintFn
-	if after {
-		fn = e.paintAfterFn
+	p.drawPart(e, box, after, false)
+}
+
+// drawInput paints e's input element, noting what it painted when its caret
+// asks to be painted again (paintPart).
+func (p *Painter) drawInput(e *node) {
+	p.drawPart(e, Rect{}, false, true)
+}
+
+func (p *Painter) drawPart(e *node, box Rect, after, input bool) {
+	call := func() {
+		if input {
+			e.paintInput(p)
+		} else if after {
+			e.paintAfterFn(p, box)
+		} else {
+			e.paintFn(p, box)
+		}
 	}
 	if p.drawing || p.s != &p.rt.scene {
 		// Into a layer or a canvas, painted whole.
-		fn(p, box)
+		call()
 		return
 	}
 	rt := p.rt
@@ -53,13 +69,13 @@ func (p *Painter) draw(e *node, box Rect, after bool) {
 	sp.run++
 	opened := sp.opened
 	p.drawing, p.asked = true, false
-	fn(p, box)
+	call()
 	p.drawing = false
 	sp.run++
 	if p.asked {
 		rt.partTransient += rt.text.TransientUses() - uses
 		sp.inParts += sp.opened - opened
-		rt.drawn = append(rt.drawn, paintPart{e: e, after: after, box: box, start: start, end: len(p.s.Ops), painter: state,
+		rt.drawn = append(rt.drawn, paintPart{e: e, after: after, input: input, box: box, start: start, end: len(p.s.Ops), painter: state,
 			under: append([]opaqueBox(nil), state.under...), holes: append([]Rect(nil), state.holes...)})
 	}
 }
@@ -114,16 +130,18 @@ func (rt *engine) repaintParts() bool {
 		p := &rt.painter
 		p.under = append(rt.under[:0], pt.under...)
 		p.holes = append(rt.holes[:0], pt.holes...)
-		fn := pt.e.paintFn
-		if pt.after {
-			fn = pt.e.paintAfterFn
-		}
 		// A part that no longer asks to be painted again stays, as what
 		// it painted last stays in the scene.
 		pt.from = len(s.Ops)
 		p.drawing, p.asked = true, false
 		rt.paths.spill.run++
-		fn(p, pt.box)
+		if pt.input {
+			pt.e.paintInput(p)
+		} else if pt.after {
+			pt.e.paintAfterFn(p, pt.box)
+		} else {
+			pt.e.paintFn(p, pt.box)
+		}
 		rt.paths.spill.run++
 		p.drawing = false
 		pt.to = len(s.Ops)
@@ -183,7 +201,7 @@ func (rt *engine) compactParts(s *scene.Scene) {
 		op := &s.Ops[i]
 		switch op.Kind {
 		case scene.OpGlyphs:
-			if op.End > op.Start {
+			if op.Start >= 0 && op.End > op.Start && int(op.End) <= len(s.Glyphs) {
 				start := int32(len(glyphs))
 				glyphs = append(glyphs, s.Glyphs[op.Start:op.End]...)
 				if hasWide {
@@ -194,11 +212,13 @@ func (rt *engine) compactParts(s *scene.Scene) {
 					}
 				}
 				op.Start, op.End = start, int32(len(glyphs))
+			} else {
+				op.Start, op.End = 0, 0
 			}
 		case scene.OpEffect:
-			if int(op.Start) < len(s.Effects) {
+			if op.Start >= 0 && int(op.Start) < len(s.Effects) {
 				fx := s.Effects[op.Start]
-				if fx.Glyphs[1] > fx.Glyphs[0] {
+				if fx.Glyphs[0] >= 0 && fx.Glyphs[1] > fx.Glyphs[0] && int(fx.Glyphs[1]) <= len(s.Glyphs) {
 					start := int32(len(glyphs))
 					glyphs = append(glyphs, s.Glyphs[fx.Glyphs[0]:fx.Glyphs[1]]...)
 					if hasWide {
@@ -209,33 +229,70 @@ func (rt *engine) compactParts(s *scene.Scene) {
 						}
 					}
 					fx.Glyphs = [2]int32{start, int32(len(glyphs))}
+				} else {
+					fx.Glyphs = [2]int32{0, 0}
 				}
 				if len(fx.Uniforms) > 0 {
-					at := len(words)
 					words = append(words, fx.Uniforms...)
-					fx.Uniforms = words[at : at+len(fx.Uniforms) : at+len(fx.Uniforms)]
 				}
 				if len(fx.WideUniforms) > 0 {
-					at := len(words)
 					words = append(words, fx.WideUniforms...)
-					fx.WideUniforms = words[at : at+len(fx.WideUniforms) : at+len(fx.WideUniforms)]
 				}
 				if len(fx.Instances) > 0 {
-					at := len(words)
 					words = append(words, fx.Instances...)
-					fx.Instances = words[at : at+len(fx.Instances) : at+len(fx.Instances)]
 				}
 				op.Start = int32(len(effects))
 				effects = append(effects, fx)
+			} else {
+				op.Start = 0
 			}
 		}
-		if op.Paint.HasStops() && op.Stops[1] > op.Stops[0] {
+		if op.Paint.HasStops() && op.Stops[0] >= 0 && op.Stops[1] > op.Stops[0] && int(op.Stops[1]) <= len(s.Stops) {
 			start := int32(len(stops))
 			stops = append(stops, s.Stops[op.Stops[0]:op.Stops[1]]...)
 			op.Stops = [2]int32{start, int32(len(stops))}
+		} else if op.Paint.HasStops() || op.Stops != [2]int32{} {
+			op.Stops = [2]int32{0, 0}
 		}
 		if op.Wide != 0 && hasWide {
 			op.Wide = remapWide(op.Wide)
+		}
+	}
+
+	at := 0
+	for i := range effects {
+		fx := &effects[i]
+		n, w, q := len(fx.Uniforms), len(fx.WideUniforms), len(fx.Instances)
+		if n > 0 {
+			fx.Uniforms = words[at : at+n : at+n]
+		} else if fx.Uniforms != nil {
+			fx.Uniforms = words[at:at:at]
+		}
+		if w > 0 {
+			fx.WideUniforms = words[at+n : at+n+w : at+n+w]
+		} else if fx.WideUniforms != nil {
+			fx.WideUniforms = words[at+n : at+n : at+n]
+		}
+		if q > 0 {
+			fx.Instances = words[at+n+w : at+n+w+q : at+n+w+q]
+		} else if fx.Instances != nil {
+			fx.Instances = words[at+n+w : at+n+w : at+n+w]
+		}
+		at += n + w + q
+	}
+
+	if len(wide) == 0 && len(effects) > 0 {
+		hasWideUniforms := false
+		for i := range effects {
+			if len(effects[i].WideUniforms) > 0 {
+				hasWideUniforms = true
+				break
+			}
+		}
+		if hasWide {
+			wide = append(wide, s.Wide[0])
+		} else if hasWideUniforms {
+			wide = append(wide, scene.WideColors{})
 		}
 	}
 
@@ -245,5 +302,7 @@ func (rt *engine) compactParts(s *scene.Scene) {
 	rt.partEffects, s.Effects = s.Effects[:0], effects
 	rt.partWide, s.Wide = s.Wide[:0], wide
 	rt.partWords, s.Words = s.Words[:0], words
-	rt.partWideMap = wideMap[:0]
+	if hasWide {
+		rt.partWideMap = wideMap[:0]
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo/internal/platform"
+	"github.com/egoist/mygo/internal/scene"
 	"github.com/egoist/mygo/internal/surface"
 )
 
@@ -239,5 +240,76 @@ func TestOccludedHoldsWithAccessibility(t *testing.T) {
 	o.frame()
 	if o.shows() != "1" {
 		t.Errorf("accessibility reads %q, not what the window shows now", o.shows())
+	}
+}
+
+type fakeOcclusionGPU struct {
+	occluded     bool
+	testOccluded bool
+	cleared      int
+}
+
+func (g *fakeOcclusionGPU) Render(*scene.Scene) error { return nil }
+func (g *fakeOcclusionGPU) Release()                  {}
+func (g *fakeOcclusionGPU) Occluded() bool            { return g.occluded }
+func (g *fakeOcclusionGPU) ClearOccluded()            { g.occluded = false; g.cleared++ }
+func (g *fakeOcclusionGPU) TestOccluded() bool {
+	if !g.testOccluded {
+		g.occluded = false
+	}
+	return g.occluded
+}
+
+type dxgiTestSurface struct {
+	occludedSurface
+	dxgiOccluded bool
+}
+
+func (s *dxgiTestSurface) Occluded() bool              { return s.occluded || s.dxgiOccluded }
+func (s *dxgiTestSurface) SetDXGIOccluded(occ bool)    { s.dxgiOccluded = occ }
+
+func TestDXGIOcclusionProbeAndSurfaceShown(t *testing.T) {
+	t.Setenv("MYGO_GPU", "0")
+	s := &dxgiTestSurface{}
+	gpu := &fakeOcclusionGPU{occluded: true, testOccluded: true}
+	h := &windowHost{
+		conn: &surface.Conn{
+			Surface: s,
+			Post:    func(f func()) { f() },
+		},
+		gpu:   gpu,
+		shown: true,
+	}
+	h.rt = newRuntime(func(c *context) {}, h)
+	defer h.detach()
+
+	h.setDXGIOccluded(true)
+	if !s.dxgiOccluded || !h.occluded() {
+		t.Fatal("expected dxgiOccluded to be true")
+	}
+	h.rt.held = true
+
+	// Still occluded: probe keeps it occluded and held.
+	h.probeDXGIOcclusion()
+	if !s.dxgiOccluded || !h.rt.held {
+		t.Fatal("expected probe while occluded to keep dxgiOccluded and rt.held")
+	}
+
+	// No longer occluded: probe clears dxgiOccluded and wakes rt.held via SurfaceShown.
+	gpu.testOccluded = false
+	asked := s.requested
+	h.probeDXGIOcclusion()
+	if s.dxgiOccluded || gpu.occluded || h.rt.held || s.requested == asked {
+		t.Fatalf("probe recovery failed: dxgi=%v gpu=%v held=%v requested=%d->%d",
+			s.dxgiOccluded, gpu.occluded, h.rt.held, asked, s.requested)
+	}
+
+	// SurfaceShown (e.g., WM_ACTIVATE) clears gpu.ClearOccluded() too.
+	gpu.occluded = true
+	s.dxgiOccluded = true
+	h.event(platform.SurfaceEvent{Kind: platform.SurfaceShown})
+	if s.dxgiOccluded || gpu.occluded || gpu.cleared == 0 {
+		t.Fatalf("SurfaceShown did not clear DXGI occlusion: dxgi=%v gpu=%v cleared=%d",
+			s.dxgiOccluded, gpu.occluded, gpu.cleared)
 	}
 }

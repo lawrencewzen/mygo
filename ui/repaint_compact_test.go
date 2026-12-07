@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/egoist/mygo/internal/scene"
 )
 
 func TestRepaintPartsCompact5000Frames(t *testing.T) {
@@ -75,5 +77,136 @@ func TestRepaintPartsCompact5000Frames(t *testing.T) {
 	}
 	if !bytes.Equal(parts.Image().Pix, whole.Image().Pix) {
 		t.Fatalf("final frame pixels differ between repaintParts and full paint")
+	}
+}
+
+func TestFocusedInputWithAnimationStaysInRepaintParts(t *testing.T) {
+	for _, multiline := range []bool{false, true} {
+		name := "TextInput"
+		if multiline {
+			name = "TextArea"
+		}
+		t.Run(name, func(t *testing.T) {
+			text := "hello world"
+			ticks := 0
+			tt := NewTester(func(c *Context) {
+				Box(c).Size(300, 160).Column().Children(func() {
+					if multiline {
+						TextArea(c, &text).Size(280, 60)
+					} else {
+						TextInput(c, &text).Size(280, 36)
+					}
+					Box(c).Size(280, 60).Draw(func(p *Painter, box Rect) {
+						p.AnimationFrameRate(60)
+						ticks++
+						p.Fill(Rect{X: box.X + float32(ticks%40), Y: box.Y, W: 10, H: 10}, RGB(255, 0, 0), 0)
+					})
+				})
+			}, 300, 160)
+
+			tt.Frame()
+			tt.ClickAt(20, 20)
+			tt.Frame()
+			if len(tt.rt.drawn) < 2 {
+				t.Fatalf("%s expected both input and animation in rt.drawn, got %d", name, len(tt.rt.drawn))
+			}
+			if tt.rt.untracked {
+				t.Fatalf("%s focused set rt.untracked = true", name)
+			}
+			startFrame := tt.rt.frame
+			startParts := tt.rt.partPaints
+			for i := 0; i < 40; i++ {
+				tt.Advance(20 * time.Millisecond)
+				if tt.rt.untracked {
+					t.Fatalf("%s frame %d: rt.untracked became true", name, i)
+				}
+			}
+			if tt.rt.frame != startFrame {
+				t.Fatalf("%s fell back to full tree build: frame %d -> %d", name, startFrame, tt.rt.frame)
+			}
+			if tt.rt.partPaints <= startParts+30 {
+				t.Fatalf("%s expected repaintParts hits, got %d -> %d", name, startParts, tt.rt.partPaints)
+			}
+		})
+	}
+}
+
+func TestCompactPartsWideSentinelEmptyRangesAndWordsRealloc(t *testing.T) {
+	var rt engine
+	fx := &scene.Effect{Name: "test"}
+	bigWords := make([]uint32, 64)
+	for i := range bigWords {
+		bigWords[i] = uint32(i + 1)
+	}
+	s := &scene.Scene{
+		Width:  100,
+		Height: 100,
+		Glyphs: []scene.Glyph{{X: 1, Y: 2}},
+		Stops:  []scene.Stop{{Color: scene.Color{R: 255, A: 255}}},
+		Wide:   []scene.WideColors{{Color: [4]float32{1, 0, 0, 1}}},
+		Effects: []scene.EffectOp{
+			{
+				Effect:       fx,
+				Glyphs:       [2]int32{1, 1}, // empty range
+				Uniforms:     bigWords[:4],
+				WideUniforms: bigWords[4:8],
+				Instances:    bigWords[8:16],
+			},
+			{
+				Effect:    fx,
+				Glyphs:    [2]int32{0, 1},
+				Uniforms:  bigWords[:32],
+				Instances: bigWords[32:64],
+			},
+		},
+		Ops: []scene.Op{
+			{Kind: scene.OpGlyphs, Start: 1, End: 1},                                    // empty glyph range
+			{Kind: scene.OpFill, Paint: scene.PaintLinearStops, Stops: [2]int32{1, 1}}, // empty stops range
+			{Kind: scene.OpEffect, Start: 0},
+			{Kind: scene.OpEffect, Start: 1},
+		},
+	}
+
+	rt.compactParts(s)
+
+	if len(s.Wide) == 0 {
+		t.Fatalf("expected wide sentinel to be preserved when WideUniforms are present")
+	}
+	if s.Ops[0].Start != 0 || s.Ops[0].End != 0 {
+		t.Fatalf("empty OpGlyphs not zeroed: %d..%d", s.Ops[0].Start, s.Ops[0].End)
+	}
+	if s.Ops[1].Stops != [2]int32{0, 0} {
+		t.Fatalf("empty Stops not zeroed: %v", s.Ops[1].Stops)
+	}
+	if s.Effects[0].Glyphs != [2]int32{0, 0} {
+		t.Fatalf("empty Effect.Glyphs not zeroed: %v", s.Effects[0].Glyphs)
+	}
+	// Verify all Effect word slices point into s.Words' final backing array.
+	if len(s.Words) == 0 {
+		t.Fatalf("expected s.Words to be populated")
+	}
+	base := &s.Words[0]
+	_ = base
+	for i := range s.Effects {
+		e := &s.Effects[i]
+		for _, sl := range [][]uint32{e.Uniforms, e.WideUniforms, e.Instances} {
+			if len(sl) == 0 {
+				continue
+			}
+			// Mutating sl[0] must be visible in s.Words (same backing array).
+			orig := sl[0]
+			sl[0] = 0xdeadbeef
+			found := false
+			for _, w := range s.Words {
+				if w == 0xdeadbeef {
+					found = true
+					break
+				}
+			}
+			sl[0] = orig
+			if !found {
+				t.Fatalf("effect %d slice detached from s.Words backing array", i)
+			}
+		}
 	}
 }

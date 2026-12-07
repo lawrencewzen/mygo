@@ -354,6 +354,7 @@ type Renderer struct {
 	asideEnded         chan struct{}
 	putOff             bool
 	occluded           bool
+	onPresent          func(bool)
 	afterAside         string
 	asideDone          string
 	readingPeriod      bool
@@ -399,15 +400,14 @@ type Renderer struct {
 	shaderCBSize int
 	shaderBytes  []byte
 	// stops is the texture of the stops of gradients (register t10), and
-	// stopsSRV the scene drawn's view of it, 0 for none; blurred are the
-	// textures of the images the frame draws blurred, the first used of
-	// them, and blurTmp the textures their passes go through.
-	stops     texture
-	stopsSRV  uintptr
-	blurred   []texture
-	used      int
-	blurTmp   [2]texture
-	blurCache map[blurKey]*blurEntry
+	// stopsSRV the scene drawn's view of it, 0 for none; blurTmp the
+	// textures their passes go through, and blurCache the cached blurred
+	// images.
+	stops          texture
+	stopsSRV       uintptr
+	blurTmp        [2]texture
+	blurCache      map[blurKey]*blurEntry
+	blurCacheBytes int64
 
 	b gpu.Builder
 
@@ -850,19 +850,15 @@ func (r *Renderer) Release() {
 		free(&p.ps)
 	}
 	free(&r.shaderCB)
-	for i := range r.blurred {
-		t := &r.blurred[i]
-		free(&t.rtv)
-		free(&t.srv)
-		free(&t.tex)
-	}
-	r.blurred = nil
 	for _, entry := range r.blurCache {
 		free(&entry.tex.rtv)
 		free(&entry.tex.srv)
 		free(&entry.tex.tex)
 	}
 	r.blurCache = nil
+	r.blurCacheBytes = 0
+	r.onPresent = nil
+	r.occluded = false
 	for _, t := range []*texture{&r.grab, &r.backdrop[0], &r.backdrop[1], &r.blurTmp[0], &r.blurTmp[1], &r.stops} {
 		free(&t.rtv)
 		free(&t.srv)
@@ -1085,14 +1081,10 @@ func (r *Renderer) draw(s *scene.Scene) error {
 func (r *Renderer) drawFrame(s *scene.Scene) (bool, error) {
 	defer r.releaseShared()
 	r.frame++
-	r.used = 0
 	if r.frame%60 == 0 && len(r.blurCache) > 0 {
 		for k, entry := range r.blurCache {
 			if r.frame-entry.lastFrame > 120 {
-				free(&entry.tex.rtv)
-				free(&entry.tex.srv)
-				free(&entry.tex.tex)
-				delete(r.blurCache, k)
+				r.evictBlurCacheEntry(k, entry)
 			}
 		}
 	}
@@ -1546,6 +1538,11 @@ func (r *Renderer) syncStops(b *gpu.Builder) error {
 	return nil
 }
 
+const (
+	maxBlurCacheEntries = 32
+	maxBlurCacheBytes   = 32 << 20
+)
+
 type blurKey struct {
 	imgID  uint64
 	area   image.Rectangle
@@ -1558,6 +1555,18 @@ type blurEntry struct {
 	tex       texture
 	ver       uint64
 	lastFrame uint64
+	bytes     int64
+}
+
+func (r *Renderer) evictBlurCacheEntry(k blurKey, entry *blurEntry) {
+	free(&entry.tex.rtv)
+	free(&entry.tex.srv)
+	free(&entry.tex.tex)
+	r.blurCacheBytes -= entry.bytes
+	if r.blurCacheBytes < 0 {
+		r.blurCacheBytes = 0
+	}
+	delete(r.blurCache, k)
 }
 
 // blurImage computes the area of img that bk says blurred
@@ -1577,6 +1586,11 @@ func (r *Renderer) blurImage(img *scene.Image, bk scene.Backdrop) uintptr {
 			entry.lastFrame = r.frame
 			return entry.tex.srv
 		}
+		for k, e := range r.blurCache {
+			if k.imgID == key.imgID && e.ver != ver {
+				r.evictBlurCacheEntry(k, e)
+			}
+		}
 	}
 	for i := range r.blurTmp {
 		if t := &r.blurTmp[i]; t.w < w || t.h < h {
@@ -1595,12 +1609,36 @@ func (r *Renderer) blurImage(img *scene.Image, bk scene.Backdrop) uintptr {
 	}
 	out := &entry.tex
 	if out.tex == 0 || out.w != w || out.h != h {
+		r.blurCacheBytes -= entry.bytes
+		if r.blurCacheBytes < 0 {
+			r.blurCacheBytes = 0
+		}
+		entry.bytes = 0
 		if r.newTarget(out, w, h, true) != nil {
+			delete(r.blurCache, key)
 			return 0
 		}
+		entry.bytes = int64(w) * int64(h) * 4
+		r.blurCacheBytes += entry.bytes
 	}
 	entry.ver = ver
 	entry.lastFrame = r.frame
+	for len(r.blurCache) > maxBlurCacheEntries || r.blurCacheBytes > maxBlurCacheBytes {
+		var oldestKey blurKey
+		var oldestEntry *blurEntry
+		for k, e := range r.blurCache {
+			if k == key {
+				continue
+			}
+			if oldestEntry == nil || e.lastFrame < oldestEntry.lastFrame {
+				oldestKey, oldestEntry = k, e
+			}
+		}
+		if oldestEntry == nil {
+			break
+		}
+		r.evictBlurCacheEntry(oldestKey, oldestEntry)
+	}
 	ctx := r.ctx
 	// No texture drawn into may be bound for reading.
 	var none [5]uintptr
@@ -1906,10 +1944,14 @@ func (r *Renderer) Occluded() bool { return r.occluded }
 // ClearOccluded clears the DXGI occlusion state.
 func (r *Renderer) ClearOccluded() { r.occluded = false }
 
+// SetOnPresent registers fn to run on the main thread after Present completes,
+// with whether DXGI returned DXGI_STATUS_OCCLUDED.
+func (r *Renderer) SetOnPresent(fn func(occluded bool)) { r.onPresent = fn }
+
 // TestOccluded probes DXGI with DXGI_PRESENT_TEST when occluded and returns
 // whether the swap chain is still occluded.
 func (r *Renderer) TestOccluded() bool {
-	if !r.occluded || r.swapChain == 0 {
+	if !r.occluded || r.swapChain == 0 || r.aside != "" {
 		return r.occluded
 	}
 	hr := presentCall(r.swapChain, 0, dxgiPresentTest, nil)
@@ -1955,6 +1997,9 @@ func (r *Renderer) show(sync uintptr) error {
 	occluded := uint32(hr) == dxgiStatusOccluded
 	r.occluded = occluded
 	r.held = r.ctx1 != 0 && !occluded
+	if r.onPresent != nil {
+		r.onPresent(occluded)
+	}
 	if r.gaveUp && !r.resizing && r.refused == 0 {
 		// DXGI took a frame at once, the swap chain settled: frames
 		// present uncapped again (uncapped.go).

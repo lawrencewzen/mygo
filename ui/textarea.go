@@ -425,6 +425,9 @@ func (a *area) paint(e *node, p *Painter, ox, oy float32) {
 	if focused && !ed.readOnly {
 		rt := e.c.rt
 		phase := p.Now().Sub(rt.blinkStart)
+		if phase < 0 {
+			phase = 0
+		}
 		const blink = 530 * time.Millisecond
 		if (phase/blink)%2 == 0 && ed.caretWidth > 0 {
 			x, y, h := a.caretAt(ed, ed.caret, ed.composeCaret)

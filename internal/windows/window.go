@@ -552,6 +552,10 @@ func (w *window) message(m uint32, wp, lp uintptr) (uintptr, bool) {
 		return 0, true
 	case wmShowWindow:
 		w.hidden = wp == 0
+		if wp != 0 && w.surface != nil && w.surface.dxgiOccluded {
+			w.surface.dxgiOccluded = false
+			w.surface.send(platform.SurfaceEvent{Kind: platform.SurfaceShown})
+		}
 		for _, v := range w.webViews {
 			v.placeEmbedded()
 		}
@@ -573,8 +577,9 @@ func (w *window) message(m uint32, wp, lp uintptr) (uintptr, bool) {
 	case wmActivate:
 		if loword(wp) != waInactive {
 			w.flyoutLeft = false
-			if w.surface != nil {
+			if w.surface != nil && w.surface.dxgiOccluded {
 				w.surface.dxgiOccluded = false
+				w.surface.send(platform.SurfaceEvent{Kind: platform.SurfaceShown})
 			}
 		}
 		if w.caption != nil {
@@ -728,12 +733,19 @@ func (w *window) sized(kind uintptr) {
 		w.state = sizeRestored
 	}
 	// Nothing of a minimized window shows (Surface.Occluded).
-	if s := w.surface; s != nil && (was == sizeMinimized) != (w.state == sizeMinimized) {
-		ev := platform.SurfaceEvent{Kind: platform.SurfaceShown}
-		if w.state == sizeMinimized {
-			ev.Kind = platform.SurfaceHidden
+	if s := w.surface; s != nil {
+		minChanged := (was == sizeMinimized) != (w.state == sizeMinimized)
+		dxgiCleared := w.state != sizeMinimized && s.dxgiOccluded
+		if dxgiCleared {
+			s.dxgiOccluded = false
 		}
-		s.send(ev)
+		if minChanged || dxgiCleared {
+			ev := platform.SurfaceEvent{Kind: platform.SurfaceShown}
+			if w.state == sizeMinimized {
+				ev.Kind = platform.SurfaceHidden
+			}
+			s.send(ev)
+		}
 	}
 	w.h.Resized()
 }

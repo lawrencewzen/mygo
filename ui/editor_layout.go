@@ -204,6 +204,9 @@ func (e *node) paintInput(p *Painter) {
 	if focused && !ed.readOnly {
 		rt := e.c.rt
 		phase := p.Now().Sub(rt.blinkStart)
+		if phase < 0 {
+			phase = 0
+		}
 		const blink = 530 * time.Millisecond
 		if (phase/blink)%2 == 0 && ed.caretWidth > 0 {
 			x, y, h := l.CaretAt(text.CaretPosition{Index: ed.displayIndex(ed.caret) + ed.composeCaret, Affinity: ed.caretAffinity})
