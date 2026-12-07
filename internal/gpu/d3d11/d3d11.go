@@ -1587,7 +1587,7 @@ func (r *Renderer) blurImage(img *scene.Image, bk scene.Backdrop) uintptr {
 			return entry.tex.srv
 		}
 		for k, e := range r.blurCache {
-			if k.imgID == key.imgID && e.ver != ver {
+			if k.imgID == key.imgID && e.ver != ver && e.lastFrame != r.frame {
 				r.evictBlurCacheEntry(k, e)
 			}
 		}
@@ -1615,7 +1615,7 @@ func (r *Renderer) blurImage(img *scene.Image, bk scene.Backdrop) uintptr {
 		}
 		entry.bytes = 0
 		if r.newTarget(out, w, h, true) != nil {
-			delete(r.blurCache, key)
+			r.evictBlurCacheEntry(key, entry)
 			return 0
 		}
 		entry.bytes = int64(w) * int64(h) * 4
@@ -1627,7 +1627,7 @@ func (r *Renderer) blurImage(img *scene.Image, bk scene.Backdrop) uintptr {
 		var oldestKey blurKey
 		var oldestEntry *blurEntry
 		for k, e := range r.blurCache {
-			if k == key {
+			if k == key || e.lastFrame == r.frame {
 				continue
 			}
 			if oldestEntry == nil || e.lastFrame < oldestEntry.lastFrame {
