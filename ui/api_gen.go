@@ -4206,6 +4206,19 @@ func (_handle Element) Cache() Element {
 	return wrapElement(_node.Cache())
 }
 
+// CacheVersion is like Cache, but skips repainting and scene diffing
+// altogether when ver (non-zero), layer size, scale, and text atlas
+// generation match the last painted layer (and nothing inside animated).
+func (_handle Element) CacheVersion(ver uint64) Element {
+	_node := _handle.node()
+	if _node == nil {
+		return Element{}
+	}
+	_ctx := _node.c
+	_ = _ctx
+	return wrapElement(_node.CacheVersion(ver))
+}
+
 // Capitalize sets what an on-screen keyboard capitalizes as one types.
 func (_handle Element) Capitalize(c Capitalization) Element {
 	_node := _handle.node()

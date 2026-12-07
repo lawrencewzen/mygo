@@ -172,6 +172,10 @@ func (s *System) MaskFull() bool {
 // still needs take much of it, or when room made for the frame before did
 // not suffice, and forgets everything else. Everything kept moves, so the
 // frame must be painted again.
+// AtlasGen returns a generation counter incremented whenever the glyph
+// atlas is reset or repacked (invalidating cached glyph UV coordinates).
+func (s *System) AtlasGen() uint64 { return s.atlasGen.Load() }
+
 func (s *System) MakeRoom() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -182,6 +186,7 @@ func (s *System) MakeRoom() {
 		}
 	}
 	s.forgetLeftOut()
+	s.atlasGen.Add(1)
 }
 
 func (s *System) makeRoom(color bool, want int, size image.Point, grow bool) {
@@ -290,6 +295,28 @@ func (s *System) ShadowGlyph(f *Font, id uint32, scale, x float32, shade Shade, 
 	return s.glyph(f, id, scale, x, shade, opaque, 0, 1+uint16(b), (*System).rasterizeShadow)
 }
 
+// GlyphQuery describes one glyph lookup for System.Glyphs.
+type GlyphQuery struct {
+	Font   *Font
+	ID     uint32
+	Scale  float32
+	X      float32
+	Shade  Shade
+	Opaque bool
+}
+
+// Glyphs looks up (and rasterizes on miss) all glyphs in reqs under a single
+// lock acquisition, appending the results to dst and returning it.
+func (s *System) Glyphs(reqs []GlyphQuery, dst []GlyphImage) []GlyphImage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range reqs {
+		r := &reqs[i]
+		dst = append(dst, s.glyphLocked(r.Font, r.ID, r.Scale, r.X, r.Shade, r.Opaque, 0, 0, nil))
+	}
+	return dst
+}
+
 // glyph returns the glyph of Glyph, or with stroke the mask of a stroke
 // stroke/16 pixels wide along it, or with shadow the mask of it blurred
 // by (shadow-1)/16 pixels, which derive rasterizes (StrokeGlyph,
@@ -297,6 +324,10 @@ func (s *System) ShadowGlyph(f *Font, id uint32, scale, x float32, shade Shade, 
 func (s *System) glyph(f *Font, id uint32, scale, x float32, shade Shade, opaque bool, stroke, shadow uint16, derive func(s *System, f *Font, id uint32, scale, dx float32, shade Shade, amount float32) GlyphImage) GlyphImage {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.glyphLocked(f, id, scale, x, shade, opaque, stroke, shadow, derive)
+}
+
+func (s *System) glyphLocked(f *Font, id uint32, scale, x float32, shade Shade, opaque bool, stroke, shadow uint16, derive func(s *System, f *Font, id uint32, scale, dx float32, shade Shade, amount float32) GlyphImage) GlyphImage {
 	if f == nil {
 		return GlyphImage{}
 	}

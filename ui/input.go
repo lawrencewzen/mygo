@@ -43,9 +43,15 @@ func (rt *engine) event(ev platform.SurfaceEvent) (taken bool) {
 		if Modifiers(ev.Mods) != rt.mods {
 			rt.buildNext()
 		}
+	case platform.PointerScroll:
+		rt.redraw = false
+		if Modifiers(ev.Mods) != rt.mods {
+			rt.buildNext()
+		}
 	default:
 		// Whatever the event changes, the next frame builds anew.
 		rt.buildNext()
+		rt.scrollOnly = false
 	}
 	switch ev.Kind {
 	case platform.SurfaceFrame, platform.SurfaceResize, platform.SurfaceShown, platform.SurfaceHidden:
@@ -338,6 +344,39 @@ func (rt *engine) rehover(painted bool) {
 	}
 }
 
+// rehoverScrollCheck computes the prospective hover chain after a scroll
+// using containsScrolled(..., true) without mutating rt.hover, and reports
+// whether hover should be updated and whether a hoverBuilt/tip/trec element
+// changed hover (requiring runFrame).
+func (rt *engine) rehoverScrollCheck() (chain []uint64, update, needBuild bool) {
+	if rt.pressed != nil || rt.scrollDrag.st != nil {
+		return nil, false, false
+	}
+	chain = rt.chain[:0]
+	if rt.pointerIn {
+		if rt.scrollShifts != nil {
+			clear(rt.scrollShifts)
+		}
+		rt.scrollShiftGen = 1
+		defer func() { rt.scrollShiftGen = 0 }()
+		for i := len(rt.hits) - 1; i >= 0; i-- {
+			h := &rt.hits[i]
+			if !rt.containsScrolled(h.st, h.r, rt.pointerX, rt.pointerY, true) {
+				continue
+			}
+			for s := h.st; s != nil; s = rt.states[s.parent] {
+				chain = append(chain, s.id)
+				if s.parent == 0 {
+					break
+				}
+			}
+			break
+		}
+	}
+	build, _ := rt.hoverNeeds(rt.hover, chain)
+	return chain, true, build
+}
+
 // unhoverGone makes what the pointer is over hover in place of the
 // element it hovered, gone in the pass just built, as a menu's backdrop
 // closing over a button, and reports whether that changes what an
@@ -400,6 +439,11 @@ func (rt *engine) hoverScrolled() {
 		return
 	}
 	chain := rt.chain[:0]
+	if rt.scrollShifts != nil {
+		clear(rt.scrollShifts)
+	}
+	rt.scrollShiftGen = 1
+	defer func() { rt.scrollShiftGen = 0 }()
 	for i := len(rt.hits) - 1; i >= 0; i-- {
 		h := &rt.hits[i]
 		if !rt.containsScrolled(h.st, h.r, rt.pointerX, rt.pointerY, true) {
@@ -447,9 +491,10 @@ func (rt *engine) pointerMove(x, y float32) {
 				y = offset
 			}
 			s.scrollTo(x, y)
+			rt.noteScrolled(s.id)
 		}
 		rt.pointerX, rt.pointerY = x, y
-		rt.requestFrame()
+		rt.askScrollFrame()
 		return
 	}
 	if rt.pressed != nil && rt.pointerIn {
@@ -958,8 +1003,11 @@ func (rt *engine) scroll(dx, dy float32, mods Modifiers, precise, momentum bool)
 				// It rests at a place once the fingers, and the momentum
 				// of their fling, settle.
 				s.snap.scrolled(rt, s, snapSettle)
+				rt.requestFrame()
+				return
 			}
-			rt.requestFrame()
+			rt.noteScrolled(s.id)
+			rt.askScrollFrame()
 			return
 		}
 	}

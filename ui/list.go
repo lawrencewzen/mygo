@@ -115,6 +115,10 @@ type ListState struct {
 	// its section scroll under it, until the next header pushes it away.
 	// Give headers a background. Headers are not chosen.
 	Header func(row int) bool
+	// Retain keeps up to this many off-screen row state subtrees alive
+	// across scroll-out/scroll-in (LRU), avoiding re-parsing or re-allocating
+	// row-local state on rapid scrubbing. Default is 0 (prune immediately).
+	Retain int
 	// Reorder, when set, lets the user drag rows to another place in the
 	// list: the rows chosen, when the row dragged is one, else that row,
 	// which the list passes in order, and the row they go before, the
@@ -307,6 +311,12 @@ type ListState struct {
 	pivotRow int
 
 	header listHeader
+	// hitStart..hitEnd is the slice range of engine.hits belonging to this
+	// list's flow children from the last commit, for scroll-only repaint.
+	hitStart, hitEnd int
+	hasBlocker       bool
+	// retainLRU holds up to Retain off-screen row element IDs, oldest first.
+	retainLRU []uint64
 	// rows are the last frame's rows by their elements' IDs, to find the
 	// row holding the focus.
 	rows  map[uint64]listRowID
@@ -445,6 +455,22 @@ func (s *ListState) Visible() (first, last int) {
 // Visible does its rows.
 func (s *ListState) AtEnd() bool {
 	s.read = true
+	return s.atEnd
+}
+
+// PeekVisible returns the first and the last row the list showed in the last
+// frame without marking the list as read by the view, so paint-only overlays
+// can inspect it without forcing rebuilds on scroll.
+func (s *ListState) PeekVisible() (first, last int) {
+	if !s.laidOut {
+		return 0, -1
+	}
+	return s.first, s.last
+}
+
+// PeekAtEnd reports whether the list showed its end in the last frame without
+// marking the list as read by the view.
+func (s *ListState) PeekAtEnd() bool {
 	return s.atEnd
 }
 
@@ -641,6 +667,7 @@ func buildList(c *context, e, owner *node, s *ListState, n int, row func(i int),
 		}
 	})
 	owner.onValueInput(listInput)
+	s.retainRows(rt, f)
 }
 
 // sync follows what changed since the last frame: rows added or removed,
@@ -1905,6 +1932,71 @@ func (s *ListState) remember(e *node, first, last int, atEnd bool, scroll float6
 	clear(s.rows)
 	for _, r := range f.rows {
 		s.rows[r.e.id] = listRowID{r.i, r.key}
+		s.unretain(r.e.id)
+	}
+}
+
+// retainRows updates the bounded LRU of off-screen row state IDs and marks
+// them kept in rt.kept before prune() runs.
+func (s *ListState) retainRows(rt *engine, f *listFrame) {
+	if s.Retain <= 0 || f.n == 0 {
+		if len(s.retainLRU) > 0 {
+			s.retainLRU = s.retainLRU[:0]
+		}
+		return
+	}
+	// Drop any IDs whose states were already pruned and any rows currently built.
+	kept := s.retainLRU[:0]
+	for _, id := range s.retainLRU {
+		if rt.states[id] != nil {
+			kept = append(kept, id)
+		}
+	}
+	s.retainLRU = kept
+	for _, r := range f.rows {
+		s.unretain(r.e.id)
+	}
+	// Collect newly off-screen rows in deterministic row-index order.
+	type evictedRow struct {
+		row int
+		id  uint64
+	}
+	var evictedBuf [16]evictedRow
+	evicted := evictedBuf[:0]
+	for id, meta := range s.rows {
+		st := rt.states[id]
+		if st != nil && (st.seen != rt.frame || st.pass != rt.pass) {
+			s.unretain(id)
+			evicted = append(evicted, evictedRow{meta.row, id})
+		}
+	}
+	if len(evicted) > 1 {
+		slices.SortFunc(evicted, func(a, b evictedRow) int { return a.row - b.row })
+	}
+	for _, ev := range evicted {
+		s.retainLRU = append(s.retainLRU, ev.id)
+	}
+	if len(s.retainLRU) > s.Retain {
+		extra := len(s.retainLRU) - s.Retain
+		copy(s.retainLRU, s.retainLRU[extra:])
+		s.retainLRU = s.retainLRU[:s.Retain]
+	}
+	if len(s.retainLRU) > 0 {
+		if rt.kept == nil {
+			rt.kept = map[uint64]bool{}
+		}
+		for _, id := range s.retainLRU {
+			rt.kept[id] = true
+		}
+	}
+}
+
+func (s *ListState) unretain(id uint64) {
+	for i, kept := range s.retainLRU {
+		if kept == id {
+			s.retainLRU = append(s.retainLRU[:i], s.retainLRU[i+1:]...)
+			return
+		}
 	}
 }
 

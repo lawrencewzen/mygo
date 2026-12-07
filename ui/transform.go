@@ -429,17 +429,6 @@ func (s *state) scrolled() (dx, dy float32) {
 // containers that scrolled since the last frame laid them out tested
 // where their offsets moved it, as the next frame will lay it out.
 func (rt *engine) containsScrolled(s *state, r Rect, x, y float32, scrolled bool) bool {
-	// How far the containers around s moved it.
-	var sx, sy float32
-	if scrolled && !s.lifted {
-		for p := rt.states[s.parent]; p != nil; p = rt.states[p.parent] {
-			dx, dy := p.scrolled()
-			sx, sy = sx+dx, sy+dy
-			if p.lifted || p.parent == 0 {
-				break
-			}
-		}
-	}
 	if !scrolled && !s.reposed && !rt.noHitFilter && r == (Rect{s.x, s.y, s.w, s.h}) {
 		// Outside what of its box showed, clipped as commit found it, the
 		// point is in none of it: most of a large tree's elements are
@@ -451,14 +440,27 @@ func (rt *engine) containsScrolled(s *state, r Rect, x, y float32, scrolled bool
 			return false
 		}
 	}
-	m, ok := s.world.Inverse()
-	if !ok {
-		return false
+	// How far the containers around s moved it.
+	var sx, sy float32
+	if scrolled && !s.lifted {
+		sx, sy = rt.scrollShift(s.parent)
 	}
-	lx, ly := m.Point(x-sx, y-sy)
-	if !r.Contains(lx, ly) || s.selfClips && !roundedContains(s.selfClip, uniformRadii(s.selfRadius), lx, ly) ||
-		s.hitFn != nil && !s.hitFn(lx, ly, Rect{s.x, s.y, s.w, s.h}) {
-		return false
+	if !s.world.Set {
+		lx, ly := x-sx, y-sy
+		if !r.Contains(lx, ly) || s.selfClips && !roundedContains(s.selfClip, uniformRadii(s.selfRadius), lx, ly) ||
+			s.hitFn != nil && !s.hitFn(lx, ly, Rect{s.x, s.y, s.w, s.h}) {
+			return false
+		}
+	} else {
+		m, ok := s.world.Inverse()
+		if !ok {
+			return false
+		}
+		lx, ly := m.Point(x-sx, y-sy)
+		if !r.Contains(lx, ly) || s.selfClips && !roundedContains(s.selfClip, uniformRadii(s.selfRadius), lx, ly) ||
+			s.hitFn != nil && !s.hitFn(lx, ly, Rect{s.x, s.y, s.w, s.h}) {
+			return false
+		}
 	}
 	// The clips around an element flying stop at it, as it paints out of
 	// them.
@@ -470,11 +472,16 @@ func (rt *engine) containsScrolled(s *state, r Rect, x, y float32, scrolled bool
 			sx, sy = sx-dx, sy-dy
 		}
 		if p.clips || p.selfClips {
-			m, ok := p.world.Inverse()
-			if !ok {
-				return false
+			var px, py float32
+			if !p.world.Set {
+				px, py = x-sx, y-sy
+			} else {
+				m, ok := p.world.Inverse()
+				if !ok {
+					return false
+				}
+				px, py = m.Point(x-sx, y-sy)
 			}
-			px, py := m.Point(x-sx, y-sy)
 			if p.clips && !roundedContains(p.clipRect, p.clipRadii, px, py) ||
 				p.selfClips && !roundedContains(p.selfClip, uniformRadii(p.selfRadius), px, py) {
 				return false
@@ -486,6 +493,31 @@ func (rt *engine) containsScrolled(s *state, r Rect, x, y float32, scrolled bool
 	}
 	w, h, _ := rt.size()
 	return x >= 0 && y >= 0 && x < w && y < h
+}
+
+func (rt *engine) scrollShift(parent uint64) (sx, sy float32) {
+	if parent == 0 {
+		return 0, 0
+	}
+	if rt.scrollShiftGen != 0 {
+		if cached, ok := rt.scrollShifts[parent]; ok {
+			return cached[0], cached[1]
+		}
+	}
+	for p := rt.states[parent]; p != nil; p = rt.states[p.parent] {
+		dx, dy := p.scrolled()
+		sx, sy = sx+dx, sy+dy
+		if p.lifted || p.parent == 0 {
+			break
+		}
+	}
+	if rt.scrollShiftGen != 0 {
+		if rt.scrollShifts == nil {
+			rt.scrollShifts = make(map[uint64][2]float32, 32)
+		}
+		rt.scrollShifts[parent] = [2]float32{sx, sy}
+	}
+	return sx, sy
 }
 
 func uniformRadii(r float32) [4]float32 { return [4]float32{r, r, r, r} }

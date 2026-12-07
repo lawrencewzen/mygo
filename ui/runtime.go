@@ -138,6 +138,9 @@ type engine struct {
 	scene           scene.Scene
 	painter         Painter
 	glyphRun        glyphRun
+	glyphReqs       []text.GlyphQuery
+	glyphImgs       []text.GlyphImage
+	glyphVis        []glyphPaintInfo
 
 	// fit sizes a window that takes its content's size (fit.go), nil
 	// for others.
@@ -477,6 +480,15 @@ type engine struct {
 	// last one began (askBuild): one only painting for the hover's look
 	// is not asked for then, as that frame shows it.
 	buildAsked bool
+	// scrollOnly tells that the frame asked for was triggered solely by
+	// scrolling and may repaint without rebuilding if all scrolled lists
+	// remain covered by their already-built rows.
+	scrollOnly     bool
+	wheelsGlided   bool
+	scrolledIDs    []uint64
+	scrollShiftGen uint64
+	scrollShifts   map[uint64][2]float32
+	commitList     *ListState
 	// viewMoved tells that what an element read of whether it is in view
 	// changed in this frame's commit (watchView).
 	viewMoved bool
@@ -757,7 +769,8 @@ func (rt *engine) runFrame() {
 	rt.inFrame = true
 	defer rt.endFrame()
 
-	rt.buildAsked, rt.lookDue, rt.viewMoved = false, false, false
+	rt.buildAsked, rt.lookDue, rt.viewMoved, rt.scrollOnly = false, false, false, false
+	rt.scrolledIDs = rt.scrolledIDs[:0]
 	rt.frame++
 	rt.input = false
 	rt.focusRead, rt.activeRead, rt.withinRead, rt.keysRead = false, false, false, false
@@ -779,7 +792,12 @@ func (rt *engine) runFrame() {
 	rt.animating, rt.repainting, rt.repaintAt = false, false, time.Time{}
 	rt.repaintRate, rt.repaintFull, rt.untracked = 0, false, false
 	rt.routeKeys()
-	rt.glideWheels(now)
+	if !rt.wheelsGlided {
+		rt.glideWheels(now)
+	} else if len(rt.wheeling) > 0 {
+		rt.animating = true
+	}
+	rt.wheelsGlided = false
 	if touchFrame != nil {
 		touchFrame(rt, now)
 	}
@@ -1143,8 +1161,20 @@ func (rt *engine) surfaceFrame() {
 			rt.pacedAt = next
 		}
 	}
+	if w, h, scale := rt.size(); rt.scrollOnly && !rt.buildAsked && !rt.inFrame && !rt.insp.open &&
+		!rt.webShown && !rt.glassShown && rt.c.overlay == nil && !rt.selection.dragging &&
+		rt.drag == nil && rt.pressed == nil && len(rt.bouncing) == 0 && len(rt.snapping) == 0 && !rt.access &&
+		rt.c.root != nil && rt.painted == [3]float32{w, h, scale} && rt.text.Generation() == rt.gen &&
+		len(rt.exits) == 0 && len(rt.revealIDs) == 0 && rt.incoming == nil && !rt.closing {
+		rt.scrollOnly = false
+		if rt.tryScrollRepaint(w, h, scale) {
+			return
+		}
+	}
+	rt.scrollOnly = false
 	if w, h, scale := rt.size(); (rt.redraw || rt.lookDue) && !rt.inFrame && rt.c.root != nil &&
-		rt.painted == [3]float32{w, h, scale} && rt.text.Generation() == rt.gen {
+		rt.painted == [3]float32{w, h, scale} && rt.text.Generation() == rt.gen &&
+		len(rt.scrolledIDs) == 0 && !rt.wheelsGlided {
 		rt.repaintFrame(w, h, scale)
 		return
 	}
@@ -1216,6 +1246,233 @@ func (rt *engine) repaintFrame(w, h, scale float32) {
 	rt.text.EndFrame()
 	rt.next()
 	rt.stats.end(rt)
+}
+
+func (rt *engine) noteScrolled(id uint64) {
+	if !slices.Contains(rt.scrolledIDs, id) {
+		rt.scrolledIDs = append(rt.scrolledIDs, id)
+	}
+}
+
+func (rt *engine) askScrollFrame() {
+	if rt.inFrame || rt.buildAsked {
+		return
+	}
+	rt.redraw, rt.lookDue = false, false
+	rt.repaintDue = time.Time{}
+	rt.scrollOnly = true
+	if rt.paceRate != 0 {
+		rt.paceRate = 0
+		rt.host.setFrameRate(0)
+	}
+	rt.host.requestFrame()
+}
+
+type scrollPlan struct {
+	s                  *state
+	ls                 *ListState
+	e                  *node
+	newY               float64
+	dy                 float32
+	vpTop, vpBot       float32
+	newFirst, newLast  int
+	firstVis, lastVis  *node
+	topMax             float64
+}
+
+// tryScrollRepaint attempts to service a scroll-only frame by shifting
+// already-built list rows and calling repaintFrame without rebuilding or
+// re-laying out the window. Phase 1 validates all lists & prospective hover
+// read-only; Phase 2 mutates only once guaranteed to succeed.
+func (rt *engine) tryScrollRepaint(w, h, scale float32) bool {
+	if len(rt.wheeling) > 0 {
+		rt.glideWheels(rt.frameTime())
+		rt.wheelsGlided = true
+	}
+	if len(rt.scrolledIDs) == 0 {
+		return false
+	}
+	var plansBuf [4]scrollPlan
+	plans := plansBuf[:0]
+	for _, id := range rt.scrolledIDs {
+		s := rt.states[id]
+		if s == nil || s.seen != rt.frame || s.list == nil {
+			return false
+		}
+		ls := s.list
+		if !ls.laidOut || ls.frame.n <= 0 || ls.frame.e == nil ||
+			ls.read || ls.followLag.moving || ls.followLag.pending || ls.MoveAnimation != nil ||
+			ls.Header != nil || ls.req.set || ls.scrolled || s.snap != nil ||
+			(s.track != nil && (!s.track.PaintOnly || s.track.glide != nil)) || ls.hasBlocker ||
+			s.scrollX != s.laidX || ls.hitEnd < ls.hitStart {
+			return false
+		}
+		e := ls.frame.e
+		if e.zOrder || e.world.Set {
+			return false
+		}
+		topMax := max(0, s.contentH-float64(s.h))
+		newY := max(0, min(s.scrollY, topMax))
+		dy := float32(newY - s.laidY)
+		if dy == 0 {
+			continue
+		}
+		// P0-3: require contiguous flow rows covering the full border box [top, bottom].
+		top := e.y + float32(ls.border)
+		bottom := e.y + e.h - float32(e.border[2])
+		vpTop := e.y + float32(ls.padTop)
+		padBot := float32(e.pad[2] + e.border[2])
+		vpBot := e.y + e.h - padBot
+
+		newFirst, newLast := 0, -1
+		var firstVis, lastVis *node
+		var firstCov, lastCov *node
+		firstCovRow, lastCovRow := -1, -1
+		prevRow := -1
+		for ch := e.first; ch != nil; ch = ch.next {
+			if !ch.listRow || ch.flags&flagAbsolute != 0 {
+				continue
+			}
+			ri, ok := ls.rows[ch.id]
+			if !ok {
+				return false
+			}
+			cy := ch.y - dy
+			if cy+ch.h > top && cy < bottom {
+				if firstCov == nil {
+					firstCov, firstCovRow = ch, ri.row
+				} else if ri.row != prevRow+1 {
+					return false
+				}
+				lastCov, lastCovRow = ch, ri.row
+				prevRow = ri.row
+			}
+			if cy+ch.h > vpTop && cy < vpBot {
+				if firstVis == nil {
+					firstVis = ch
+					newFirst = ri.row
+				}
+				lastVis = ch
+				newLast = ri.row
+			}
+		}
+		if firstCov == nil || firstVis == nil {
+			return false
+		}
+		if firstCov.y-dy > top+0.5 && firstCovRow > 0 {
+			return false
+		}
+		if lastCov.y+lastCov.h-dy < bottom-0.5 && lastCovRow < ls.frame.n-1 {
+			return false
+		}
+		if ls.EndReached != nil && newLast >= ls.frame.n-1-max(ls.NearEnd, 0) && !ls.nearEnd {
+			return false
+		}
+		plans = append(plans, scrollPlan{
+			s: s, ls: ls, e: e, newY: newY, dy: dy,
+			vpTop: vpTop, vpBot: vpBot,
+			newFirst: newFirst, newLast: newLast,
+			firstVis: firstVis, lastVis: lastVis, topMax: topMax,
+		})
+	}
+	// Phase 1b: prospective hover check before any mutation.
+	hoverChain, updateHover, needBuild := rt.rehoverScrollCheck()
+	if needBuild {
+		rt.chain = hoverChain[:0]
+		return false
+	}
+	// Phase 2: apply all validated scroll shifts.
+	for i := range plans {
+		pl := &plans[i]
+		s, ls, e := pl.s, pl.ls, pl.e
+		s.scrollTo(s.scrollX, pl.newY)
+		if s.track != nil {
+			s.track.MaxY = float32(max(0, e.contentH-float64(e.h)))
+		}
+		s.laidY = pl.newY
+		ls.wroteY = pl.newY
+		ls.first, ls.last = pl.newFirst, pl.newLast
+		ls.anchor = max(0, pl.newFirst)
+		ls.inset = float64(pl.vpTop) - float64(pl.firstVis.y-pl.dy)
+		if ls.Key != nil && !ls.KeepOffset {
+			ls.anchorKey = ls.Key(ls.anchor)
+		} else {
+			ls.anchorKey = nil
+		}
+		ls.atEnd = pl.newLast == ls.frame.n-1 && pl.lastVis.y+pl.lastVis.h-pl.dy <= pl.vpBot+0.5
+		ls.following = pl.topMax > 0 && pl.newY >= pl.topMax-0.5
+
+		listClipR, _ := e.clipRect()
+		clip := intersect(e.visualRect(listClipR), Rect{s.vx, s.vy, s.vw, s.vh})
+		if s.selfClips {
+			clip = intersect(clip, e.visualRect(s.selfClip))
+		}
+		for ch := e.first; ch != nil; ch = ch.next {
+			if ch.listRow && ch.flags&flagAbsolute == 0 {
+				shiftSubtreeY(ch, -pl.dy, clip)
+			}
+		}
+		for k := ls.hitStart; k < ls.hitEnd && k < len(rt.hits); k++ {
+			rt.hits[k].r.Y -= pl.dy
+		}
+	}
+	rt.wheelsGlided = false
+	rt.scrolledIDs = rt.scrolledIDs[:0]
+	if updateHover {
+		oldHover := rt.hover
+		if rt.setHover(hoverChain) {
+			rt.chain = oldHover[:0]
+		} else {
+			rt.chain = hoverChain[:0]
+		}
+	}
+	wheelAnim := rt.animating
+	rt.animating = false
+	rt.untracked = true
+	rt.repaintFrame(w, h, scale)
+	if wheelAnim && !rt.buildAsked {
+		rt.askScrollFrame()
+	}
+	return true
+}
+
+func shiftSubtreeY(e *node, dy float32, clip Rect) {
+	e.y += dy
+	e.ink[1] += dy
+	e.ink[3] += dy
+	for k := range e.frags {
+		e.frags[k].Y += dy
+	}
+	w := e.transformAt(e.x, e.y)
+	if e.parent != nil && e != e.c.overlay {
+		base := e.parent.world
+		if contentStretch != nil && e.parent.scrolls() {
+			base = contentStretch(base, e.parent)
+		}
+		w = base.Mul(w)
+	}
+	e.world = w
+	childClip := clip
+	if s := e.st; s != nil {
+		s.world = w
+		s.y += dy
+		s.cy += dy
+		if s.clips {
+			s.clipRect, s.clipRadii = e.clipRect()
+			childClip = intersect(childClip, e.visualRect(s.clipRect))
+		}
+		s.selfClip, s.selfRadius, s.selfClips = e.selfClip()
+		if s.selfClips {
+			childClip = intersect(childClip, e.visualRect(s.selfClip))
+		}
+		if !s.invisible {
+			v := intersect(e.visualRect(Rect{e.x, e.y, e.w, e.h}), clip)
+			s.vx, s.vy, s.vw, s.vh = v.X, v.Y, v.W, v.H
+		}
+	}
+	for ch := e.first; ch != nil; ch = ch.next {
+		shiftSubtreeY(ch, dy, childClip)
+	}
 }
 
 // makeRoom prepares a recovery paint. On the last try, a still-full
@@ -1363,6 +1620,34 @@ func (rt *engine) prune() {
 				if len(rt.free) < maxFree {
 					rt.free = append(rt.free, s)
 				}
+			} else {
+				// Retained off-screen state: release ephemeral input/scroll/GPU
+				// resources while keeping local AST/text caches.
+				if rt.scrollDrag.st == s {
+					rt.scrollDrag.st = nil
+				}
+				if rt.pressEnded == s {
+					rt.pressEnded = nil
+				}
+				s.clicks, s.quietClicks, s.rightClicks, s.doubleClicks = 0, 0, 0, 0
+				s.pressX, s.pressY, s.dragX, s.dragY = 0, 0, 0, 0
+				s.pressed, s.pressPending, s.released, s.canceled = false, false, false, false
+				s.releaseLater = struct {
+					due, released       bool
+					canceled            bool
+					x, y                float32
+					clicks, rightClicks int
+					quietClicks         int
+					clickMods           Modifiers
+				}{}
+				s.dropped, s.droppedValue, s.hasDropped = nil, nil, false
+				s.typed, s.typing = "", false
+				s.wheel = nil
+				s.effectLayer = nil
+				if s.textAdapter != nil {
+					s.textAdapter.release()
+					s.textAdapter = nil
+				}
 			}
 		}
 	}
@@ -1457,6 +1742,7 @@ func (rt *engine) requestFrame() {
 func (rt *engine) askBuild() {
 	rt.buildNext()
 	rt.buildAsked = true
+	rt.scrollOnly = false
 	// The surface may have been told of a lower rate for drawings that
 	// move slowly (pace): what asked for this frame, as the pointer
 	// moving onto an item of a menu, would wait for its next refresh,
@@ -1580,6 +1866,7 @@ func (rt *engine) dropFrame() {
 	clear(rt.states)
 	rt.free = nil
 	rt.hits, rt.liftHits = nil, nil
+	clear(rt.scrollShifts)
 	rt.journal = journal{}
 	if checkBuilt != nil {
 		checkBuilt(rt, builtDropped)
@@ -1648,7 +1935,7 @@ func (rt *engine) commitElement(e *node, clip Rect, hidden bool) {
 		rt.pressLostX, rt.pressLostY = s.local(rt.pointerX, rt.pointerY)
 	}
 	s.page = rt.commitPage
-	if e.flags&flagPage != 0 {
+	if e.flags&flagPage != 0 || (e.listRow && e.parent != nil && e.parent.list != nil && e.parent.list.s.Retain > 0) {
 		rt.commitPage = e.id
 	}
 	if e.poseSet {
@@ -1854,12 +2141,26 @@ func (rt *engine) commitElement(e *node, clip Rect, hidden bool) {
 	if s.selfClips {
 		clip = intersect(clip, e.visualRect(s.selfClip))
 	}
+	if rt.commitList != nil && (e.sticky || e.lift || s.view != nil) {
+		rt.commitList.hasBlocker = true
+	}
+	var prevCommitList *ListState
+	var hasCommitList bool
+	if e.list != nil && e.list.s != nil {
+		prevCommitList, hasCommitList = rt.commitList, true
+		rt.commitList = e.list.s
+		e.list.s.hasBlocker = false
+		e.list.s.hitStart = len(rt.hits)
+	}
 	// Children in flow first, absolute ones above them: the paint order.
 	// Sticky ones are in the flow for the focus, and paint among the
 	// absolute ones, where their hits go.
 	// A child with a z-index moves its hits to where it paints.
 	if e.zOrder && e != e.c.overlay && zCommit != nil {
 		zCommit(rt, e, clip, invisible)
+		if hasCommitList {
+			e.list.s.hitEnd = len(rt.hits)
+		}
 	} else {
 		var stuckBuf [4][2]int
 		stuck := stuckBuf[:0]
@@ -1872,6 +2173,9 @@ func (rt *engine) commitElement(e *node, clip Rect, hidden bool) {
 				}
 			}
 		}
+		if hasCommitList {
+			e.list.s.hitEnd = len(rt.hits)
+		}
 		moved := 0
 		for ch := e.first; ch != nil; ch = ch.next {
 			switch {
@@ -1881,6 +2185,12 @@ func (rt *engine) commitElement(e *node, clip Rect, hidden bool) {
 				moved = rt.stickyHits(stuck[0], moved)
 				stuck = stuck[1:]
 			}
+		}
+	}
+	if hasCommitList {
+		rt.commitList = prevCommitList
+		if prevCommitList != nil && e.list.s.hasBlocker {
+			prevCommitList.hasBlocker = true
 		}
 	}
 	if lifting {

@@ -116,10 +116,15 @@ func (p *Painter) clipIn(e *node) Rect {
 // frame before (keepInk).
 func (p *Painter) inkArea(e *node, from Rect) Rect {
 	st := e.st
+	ink := st.ink
 	if st.inkFrame == p.rt.frame {
-		return inkUnion(from, st.lastInk)
+		ink = st.lastInk
 	}
-	return inkUnion(from, st.ink)
+	if ink.W > 0 && ink.H > 0 {
+		ink.X += e.x
+		ink.Y += e.y
+	}
+	return inkUnion(from, ink)
 }
 
 // keepInk returns what the scene of e's layer, drawn from x0, y0 of its
@@ -128,15 +133,16 @@ func (p *Painter) inkArea(e *node, from Rect) Rect {
 // rather than as their boxes: a blur, a shadow or a text's shadow inside
 // it reaching out of them shows whole.
 func (p *Painter) keepInk(e *node, cv *Canvas, x0, y0, s float32) Rect {
-	var r Rect
+	var r, rel Rect
 	if b := inkBounds(cv.img.Scene); !b.Empty() {
 		r = Rect{(b.X + x0) / s, (b.Y + y0) / s, b.W / s, b.H / s}
+		rel = Rect{r.X - e.x, r.Y - e.y, r.W, r.H}
 	}
 	st := e.st
 	if st.inkFrame != p.rt.frame {
 		st.lastInk, st.inkFrame = st.ink, p.rt.frame
 	}
-	st.ink = r
+	st.ink = rel
 	return r
 }
 

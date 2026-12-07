@@ -116,12 +116,13 @@ func (p *Painter) paintEffect(e *node) bool {
 			return false // too large to render apart: as it is
 		}
 		render := layerPaint(e, -x0/ls, -y0/ls, p.lifting, view)
+		hit := false
 		if e.cache != nil {
-			e.cache.draw(cv, p, ls, w, h, render)
+			hit = e.cache.draw(cv, p, ls, w, h, render)
 		} else {
 			cv.drawPart(p, s, w, h, render)
 		}
-		if e.effect != nil || again {
+		if hit || e.effect != nil || again {
 			break
 		}
 		// What it painted beyond the layer, as a shadow or a blur inside
@@ -150,9 +151,14 @@ func (p *Painter) paintEffect(e *node) bool {
 func (p *Painter) layer(e *node, from Rect, s float32) (cv *Canvas, x0, y0 float32, w, h int) {
 	x0 = float32(math.Floor(float64(from.X * s)))
 	y0 = float32(math.Floor(float64(from.Y * s)))
-	x1 := float32(math.Ceil(float64((from.X + from.W) * s)))
-	y1 := float32(math.Ceil(float64((from.Y + from.H) * s)))
-	w, h = int(x1-x0), int(y1-y0)
+	if e.cache != nil {
+		w = int(math.Ceil(float64(from.W*s))) + 1
+		h = int(math.Ceil(float64(from.H*s))) + 1
+	} else {
+		x1 := float32(math.Ceil(float64((from.X + from.W) * s)))
+		y1 := float32(math.Ceil(float64((from.Y + from.H) * s)))
+		w, h = int(x1-x0), int(y1-y0)
+	}
 	if w <= 0 || h <= 0 || w > maxEffectLayer || h > maxEffectLayer {
 		return nil, 0, 0, 0, 0
 	}

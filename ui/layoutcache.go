@@ -3,6 +3,7 @@ package ui
 import (
 	"slices"
 
+	"github.com/egoist/mygo/internal/scene"
 	"github.com/egoist/mygo/internal/text"
 )
 
@@ -158,7 +159,7 @@ func sameLayout(e *node, parent uint64, index int, changed bool) bool {
 	}
 	equal := fresh && r.style == e.layoutStyle && r.flags == e.flags&layoutFlags && r.hidden == e.hidden &&
 		r.spans == spans && r.media == media && r.placeOn == placeOn &&
-		r.parent == parent && r.index == int32(index) && r.nchild == int32(e.nchild) &&
+		r.parent == parent && (e.listRow || r.index == int32(index)) && r.nchild == int32(e.nchild) &&
 		slices.Equal(r.cols, e.cols) && slices.Equal(r.rows, e.rows)
 	if !equal {
 		r.ok = true
@@ -181,8 +182,8 @@ func sameLayout(e *node, parent uint64, index int, changed bool) bool {
 	// that change what is inside them as they lay out, whose elements
 	// keep nothing: the next layout finds their states not seen by this
 	// one.
-	self := e.kind == kindInput || e.attach != 0 || e.ghosts
-	tree := e.special ||
+	self := e.kind == kindInput || e.attach != 0 || e.ghosts || e.list != nil
+	tree := (e.special && e.list == nil) ||
 		e.leaving != 0 || e.kind == kindText && e.first != nil
 	if tree {
 		keepNoLayout(e)
@@ -346,6 +347,28 @@ func keepBox(e *node, w, h float32, start uint64) {
 // lays out its text at once where it is the same; one whose text changed
 // asks the text system. The text system lets go of the fonts its layouts
 // hold as its generation changes, and so do these.
+type cachedGlyphLine struct {
+	start, end int
+	y, height  float32
+	baseline   float32
+	baseY      float32
+}
+
+type cachedGlyphs struct {
+	layout        *text.Layout
+	textGen       uint64
+	atlasGen      uint64
+	scale         float32
+	x, dx         float32
+	color         Color
+	opacity       float32
+	opaque        bool
+	spanKey       string
+	spanColorHash uint64
+	glyphs        []scene.Glyph
+	lines         []cachedGlyphLine
+}
+
 type heldText struct {
 	gen uint64
 	// leaf holds the max-content and min-content widths of the text laid
@@ -355,8 +378,9 @@ type heldText struct {
 	leafSingle bool
 	leafOK     bool
 	// at are the last layouts at widths, next the one to replace.
-	at   [2]*text.Layout
-	next uint8
+	at     [2]*text.Layout
+	next   uint8
+	glyphs *cachedGlyphs
 }
 
 // heldText returns what e's state keeps of its text, nil where the
@@ -371,7 +395,14 @@ func (e *node) heldText() *heldText {
 		t = &heldText{gen: rt.gen}
 		e.st.text = t
 	} else if t.gen != rt.gen {
-		*t = heldText{gen: rt.gen}
+		g := t.glyphs
+		if g != nil {
+			g.layout = nil
+			g.spanKey = ""
+			g.glyphs = g.glyphs[:0]
+			g.lines = g.lines[:0]
+		}
+		*t = heldText{gen: rt.gen, glyphs: g}
 	}
 	return t
 }
@@ -380,7 +411,14 @@ func (e *node) heldText() *heldText {
 // taking the state, as rows coming into view take those of rows gone.
 func (t *heldText) emptied() *heldText {
 	if t != nil {
-		*t = heldText{}
+		g := t.glyphs
+		if g != nil {
+			g.layout = nil
+			g.spanKey = ""
+			g.glyphs = g.glyphs[:0]
+			g.lines = g.lines[:0]
+		}
+		*t = heldText{glyphs: g}
 	}
 	return t
 }

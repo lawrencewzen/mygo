@@ -418,6 +418,7 @@ type dwrite struct {
 	textSeed  maphash.Seed
 	frame     uint64
 	thin      map[uintptr]bool // whether a font face is too thin for antialiasing
+	modes     map[dwriteModeKey][2]uintptr
 
 	// The system's settings for text (settings): its rendering parameters,
 	// the correction renderers apply, whether it smooths fonts with
@@ -1437,12 +1438,22 @@ func (e *dwrite) textParams() (scene.TextParams, bool) {
 }
 
 // mode returns the rendering mode and grid fitting DirectWrite recommends
+type dwriteModeKey struct {
+	native uintptr
+	size   float32
+	scale  uint32
+}
+
 // for a font at scale pixels per DIP, as Direct2D draws it with: from
 // Windows 10, with natural symmetric rendering downsampled at high
 // resolutions (IDWriteFontFace3).
 func (e *dwrite) mode(f *Font, scale float32) (mode, gridFit uintptr) {
 	if e.aliased {
 		return renderingModeAliased, gridFitModeDefault
+	}
+	key := dwriteModeKey{native: f.native, size: f.Size, scale: uint32(scale*256 + 0.5)}
+	if cached, ok := e.modes[key]; ok {
+		return cached[0], cached[1]
 	}
 	mode, gridFit = renderingModeNaturalSymmetric, gridFitModeDefault
 	face, index := uintptr(0), 0
@@ -1466,7 +1477,14 @@ func (e *dwrite) mode(f *Font, scale float32) (mode, gridFit uintptr) {
 	if m == renderingModeOutline {
 		m = renderingModeNaturalSymmetric
 	}
-	return uintptr(m), uintptr(g)
+	mode, gridFit = uintptr(m), uintptr(g)
+	if e.modes == nil {
+		e.modes = make(map[dwriteModeKey][2]uintptr, 32)
+	} else if len(e.modes) >= 512 {
+		clear(e.modes)
+	}
+	e.modes[key] = [2]uintptr{mode, gridFit}
+	return mode, gridFit
 }
 
 // positions are those DirectWrite rasterizes glyphs at in their rendering
@@ -2195,8 +2213,15 @@ func (e *dwrite) forgetFonts() {
 	clear(e.numbers)
 	clear(e.wholes)
 	clear(e.wrapFonts)
+	clear(e.thin)
+	clear(e.modes)
 	e.dropScratch()
 }
 
 // releaseFonts releases the faces of the Fonts nothing refers to.
-func (e *dwrite) releaseFonts() { e.releaseDead(release) }
+func (e *dwrite) releaseFonts() {
+	if e.releaseDead(release) {
+		clear(e.thin)
+		clear(e.modes)
+	}
+}

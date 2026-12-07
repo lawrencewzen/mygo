@@ -252,12 +252,17 @@ func (b *Builder) clipTexture(c *clip, shapes []scene.ClipShape) uintptr {
 	// the one the clip in its place had last frame, which it most likely
 	// is, changed; else a new one.
 	found, reuse := -1, -1
+	shift := image.Point{}
 	for i := range b.maskSlots {
 		m := &b.maskSlots[i]
 		// A mask of more of the frame than the clip's scissor rectangle
 		// holds the same coverage there.
 		if area.In(m.area) && slices.EqualFunc(m.shapes, shapes, func(a, b scene.ClipShape) bool { return a.Same(&b) }) {
 			found = i
+			break
+		}
+		if dx, dy, ok := sameTranslatedShapes(m.shapes, shapes); ok && area.Sub(image.Pt(dx, dy)).In(m.area) {
+			found, shift = i, image.Pt(dx, dy)
 			break
 		}
 		if reuse < 0 && m.frame == b.frame-1 && m.slot == c.maskSlot {
@@ -277,9 +282,34 @@ func (b *Builder) clipTexture(c *clip, shapes []scene.ClipShape) uintptr {
 	}
 	m := &b.maskSlots[found]
 	m.frame, m.slot = b.frame, c.maskSlot
-	c.maskArea = m.area
+	c.maskArea = m.area.Add(shift)
 	c.maskTexture = b.imageTexture(m.image)
 	return c.maskTexture
+}
+
+func sameTranslatedShapes(a, b []scene.ClipShape) (dx, dy int, ok bool) {
+	if len(a) == 0 || len(a) != len(b) {
+		return 0, 0, false
+	}
+	for i := range a {
+		sa, sb := &a[i], &b[i]
+		if sa.Transform.Set || sb.Transform.Set || sa.Paint != scene.PaintSolid || sb.Paint != scene.PaintSolid ||
+			sa.Mask != nil || sb.Mask != nil || sa.Rect.W != sb.Rect.W || sa.Rect.H != sb.Rect.H ||
+			sa.Radii != sb.Radii || sa.Continuous != sb.Continuous {
+			return 0, 0, false
+		}
+		fx, fy := sb.Rect.X-sa.Rect.X, sb.Rect.Y-sa.Rect.Y
+		ix, iy := int(math.Round(float64(fx))), int(math.Round(float64(fy)))
+		if float32(ix) != fx || float32(iy) != fy {
+			return 0, 0, false
+		}
+		if i == 0 {
+			dx, dy = ix, iy
+		} else if ix != dx || iy != dy {
+			return 0, 0, false
+		}
+	}
+	return dx, dy, true
 }
 
 // maskArea returns the frame pixels to rasterize a clip's mask into,

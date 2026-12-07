@@ -129,6 +129,10 @@ type Options struct {
 	// it shares that view's, whose Copy as Markdown copies its text as
 	// the Markdown of its own source.
 	ShareSelection bool
+	// InlineEpoch, when incremented by the app (e.g. when async inline
+	// math formulas finish rasterizing), clears only paragraph caches so
+	// inline objects re-measure without clearing code blocks or tables.
+	InlineEpoch uint64
 
 	images sync.Map // url → *imageEntry
 }
@@ -229,6 +233,7 @@ type viewState struct {
 	scrollTo      int
 	anchor        string
 	anchorVersion uint64
+	inlineEpoch   uint64
 	notes         map[string]int
 	sb            spanBuilder
 	fade          func(src int) float32
@@ -384,6 +389,10 @@ func (st *viewState) theme(c *ui.Context) {
 		for _, cs := range st.codes {
 			cs.chunks = cs.chunks[:0]
 		}
+	}
+	if st.o.InlineEpoch != st.inlineEpoch {
+		st.inlineEpoch = st.o.InlineEpoch
+		clear(st.paras)
 	}
 	st.sb.d, st.sb.th = st.doc, &st.th
 }

@@ -252,9 +252,12 @@ func (e *node) setInk(vis Rect) {
 	ink := [4]float32{vis.X - m, vis.Y - m, vis.X + vis.W + m, vis.Y + vis.H + m}
 	no := e.isInline() || e.kind == kindText && e.first != nil || e.effect != nil || e.blur > 0 ||
 		e.flags&(flagDividers|flagDebug) != 0 || e.ghosts || e.leaving != 0 || e.st.trec != nil
+	clipped := e.flags&flagClip == flagClip || e.flags&(flagScrollX|flagScrollY) != 0
 	for ch := e.first; ch != nil; ch = ch.next {
 		ink = [4]float32{min(ink[0], ch.ink[0]), min(ink[1], ch.ink[1]), max(ink[2], ch.ink[2]), max(ink[3], ch.ink[3])}
-		no = no || ch.noCull
+		if !clipped {
+			no = no || ch.noCull
+		}
 	}
 	e.ink, e.noCull = ink, no
 }
@@ -998,6 +1001,13 @@ func (p *Painter) textBackgrounds(l *text.Layout, x, y float32, ts textStyle, sp
 }
 
 // textForeground paints glyphs and decorations over backgrounds and selection.
+type glyphPaintInfo struct {
+	idx   int
+	pen   float32
+	color Color
+	shade text.Shade
+}
+
 func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts textStyle, sp *spanPaint) {
 	if l == nil {
 		return
@@ -1029,6 +1039,61 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 	// them; else at the painter's scale, clips then applying to pen.
 	gs := p.glyphSpace(l, x, y, moves)
 	s := gs.scale
+	opaque := p.opaque && !moves
+	atlasGen := sys.AtlasGen()
+	var spanColorHash uint64
+	if sp != nil && p.owner != nil && p.owner.spans != nil {
+		spanColorHash = p.owner.spans.colorHash
+	}
+	canCache := !moves && !p.transform.Set && p.owner != nil && p.owner.text != nil &&
+		p.inline != nil && p.inline.st == p.owner && p.inline.tl == l &&
+		p.owner.text.gen == p.rt.gen &&
+		p.opacity > 0 && len(l.Lines) <= 64 &&
+		(sp == nil || p.owner.spans != nil && len(p.owner.spans.inline) == 0) &&
+		(!clips || (x >= p.clip.X && x+l.Width <= p.clip.X+p.clip.W))
+	if canCache {
+		if cg := p.owner.text.glyphs; cg != nil && cg.layout == l && cg.textGen == p.owner.text.gen &&
+			cg.atlasGen == atlasGen && cg.scale == s && cg.x == x && cg.dx == gs.dx &&
+			cg.color == color && cg.opacity == p.opacity && cg.opaque == opaque &&
+			cg.spanKey == l.Params.Spans && cg.spanColorHash == spanColorHash {
+			start := int32(len(p.s.Glyphs))
+			for li := range cg.lines {
+				cl := &cg.lines[li]
+				if clips && (y+cl.y > p.clip.Y+p.clip.H || y+cl.y+cl.height < p.clip.Y) {
+					continue
+				}
+				if cl.end > cl.start {
+					deltaY := sys.Baseline((y+cl.baseline)*s+gs.dy) - cl.baseY
+					dst := p.s.Glyphs
+					n := len(dst)
+					need := cl.end - cl.start
+					if cap(dst)-n < need {
+						grown := make([]scene.Glyph, n, max(2*cap(dst), n+need))
+						copy(grown, dst)
+						dst = grown
+					}
+					dst = dst[:n+need]
+					copy(dst[n:], cg.glyphs[cl.start:cl.end])
+					if deltaY != 0 {
+						for k := n; k < len(dst); k++ {
+							dst[k].Y += deltaY
+						}
+					}
+					p.s.Glyphs = dst
+				}
+				if sp != nil {
+					sp.lines(p, l, li, x, y, color, deco)
+				}
+				if deco.underline || deco.strike {
+					p.decorations(l, li, 0, len(l.Lines[li].Glyphs), x, y, deco, color)
+				}
+			}
+			if end := int32(len(p.s.Glyphs)); end > start {
+				gs.add(p, scene.Op{Kind: scene.OpGlyphs, Start: start, End: end})
+			}
+			return
+		}
+	}
 	start := int32(len(p.s.Glyphs))
 	var run *glyphRun
 	if sys.JoinsGlyphs() && !moves {
@@ -1037,55 +1102,131 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 		run.ids, run.pens, run.glyphs = run.ids[:0], run.pens[:0], run.glyphs[:0]
 		run.scale = s
 	}
+	reqs := p.rt.glyphReqs[:0]
+	imgs := p.rt.glyphImgs[:0]
+	vis := p.rt.glyphVis[:0]
+	var buildCG *cachedGlyphs
+	if canCache {
+		buildCG = p.owner.text.glyphs
+		if buildCG == nil {
+			buildCG = &cachedGlyphs{}
+		}
+		buildCG.layout = nil
+		buildCG.glyphs = buildCG.glyphs[:0]
+		if cap(buildCG.lines) < len(l.Lines) {
+			buildCG.lines = make([]cachedGlyphLine, len(l.Lines))
+		} else {
+			buildCG.lines = buildCG.lines[:len(l.Lines)]
+		}
+		buildCG.textGen = p.owner.text.gen
+		buildCG.atlasGen = atlasGen
+		buildCG.scale = s
+		buildCG.x = x
+		buildCG.dx = gs.dx
+		buildCG.color = color
+		buildCG.opacity = p.opacity
+		buildCG.opaque = opaque
+		buildCG.spanKey = l.Params.Spans
+		buildCG.spanColorHash = spanColorHash
+	}
 	for li := range l.Lines {
 		line := &l.Lines[li]
-		if clips && (y+line.Y > p.clip.Y+p.clip.H || y+line.Y+line.Height < p.clip.Y) {
+		lineVis := !clips || !(y+line.Y > p.clip.Y+p.clip.H || y+line.Y+line.Height < p.clip.Y)
+		if !lineVis && buildCG == nil {
 			continue
 		}
 		baseline := sys.Baseline((y+line.Baseline)*s + gs.dy)
-		for _, g := range line.Glyphs {
+		reqs = reqs[:0]
+		vis = vis[:0]
+		spanCur := 0
+		for giIdx := range line.Glyphs {
+			g := &line.Glyphs[giIdx]
 			pen := (x+g.X)*s + gs.dx
-			if g.Object || clips && (pen > (p.clip.X+p.clip.W)*s || pen+(g.Advance+g.Size)*s < p.clip.X*s) {
+			if g.Object || (buildCG == nil && clips && (pen > (p.clip.X+p.clip.W)*s || pen+(g.Advance+g.Size)*s < p.clip.X*s)) {
 				continue
 			}
-			ix := float32(math.Floor(float64(pen)))
 			glyphColor, glyphShade := color, shade
 			if sp != nil {
-				if glyphColor = sp.color(sp.at(g.Cluster), color); glyphColor != color {
+				if glyphColor = sp.color(sp.atCursor(g.Cluster, &spanCur), color); glyphColor != color {
 					if glyphColor.A == 0 {
 						continue // faded out, or hidden: its advance stays
 					}
 					glyphShade = text.ShadeOf(glyphColor.R, glyphColor.G, glyphColor.B)
 				}
 			}
-			gi := sys.Glyph(g.Font, g.ID, s, pen, glyphShade, p.opaque && !moves)
+			reqs = append(reqs, text.GlyphQuery{Font: g.Font, ID: g.ID, Scale: s, X: pen, Shade: glyphShade, Opaque: opaque})
+			vis = append(vis, glyphPaintInfo{idx: giIdx, pen: pen, color: glyphColor, shade: glyphShade})
+		}
+		imgs = sys.Glyphs(reqs, imgs[:0])
+		lineStart, wideStart := len(p.s.Glyphs), len(p.s.Wide)
+		for k := range vis {
+			gi := imgs[k]
 			if !gi.OK {
 				continue
 			}
-			glyphColor = glyphColor.Alpha(p.opacity)
+			info := vis[k]
+			g := line.Glyphs[info.idx]
+			pen := info.pen
+			ix := float32(math.Floor(float64(pen)))
+			glyphColor := info.color.Alpha(p.opacity)
 			gb := glyphBaseline(sys, &g, line, y, baseline, gs)
+			wide := p.glyphWide(glyphColor)
+			if buildCG != nil && (wide != 0 || g.Y != line.Baseline) {
+				buildCG = nil
+				if !lineVis {
+					break
+				}
+			}
 			sg := scene.Glyph{
 				X: ix + gi.Left, Y: gb + gi.Top, W: float32(gi.W), H: float32(gi.H),
 				U: gi.X, V: gi.Y, UW: gi.W, VH: gi.H,
 				Transform: gs.inlineTransform(p, g.Cluster, moves),
-				Color:     glyphColor.scene(), Wide: p.glyphWide(glyphColor), Colored: gi.Colored, Subpixel: gi.Subpixel, Thin: gi.Thin,
+				Color:     glyphColor.scene(), Wide: wide, Colored: gi.Colored, Subpixel: gi.Subpixel, Thin: gi.Thin,
 			}
 			if run != nil {
-				run.add(p, g, gi, pen, sg, glyphShade, gb)
+				run.add(p, g, gi, pen, sg, info.shade, gb)
 				continue
 			}
 			p.s.Glyphs = append(p.s.Glyphs, sg)
 		}
 		if run != nil {
-			run.flush(p)
+			if lineVis || buildCG != nil {
+				run.flush(p)
+			} else {
+				run.ids, run.pens, run.glyphs = run.ids[:0], run.pens[:0], run.glyphs[:0]
+			}
 		}
-		if sp != nil {
-			sp.lines(p, l, li, x, y, color, deco)
+		lineEnd := len(p.s.Glyphs)
+		if buildCG != nil {
+			cgStart := len(buildCG.glyphs)
+			buildCG.glyphs = append(buildCG.glyphs, p.s.Glyphs[lineStart:lineEnd]...)
+			buildCG.lines[li] = cachedGlyphLine{
+				start:    cgStart,
+				end:      len(buildCG.glyphs),
+				y:        line.Y,
+				height:   line.Height,
+				baseline: line.Baseline,
+				baseY:    baseline,
+			}
 		}
-		if deco.underline || deco.strike {
-			p.decorations(l, li, 0, len(line.Glyphs), x, y, deco, color)
+		if !lineVis {
+			p.s.Glyphs = p.s.Glyphs[:lineStart]
+			p.s.Wide = p.s.Wide[:wideStart]
+		}
+		if lineVis {
+			if sp != nil {
+				sp.lines(p, l, li, x, y, color, deco)
+			}
+			if deco.underline || deco.strike {
+				p.decorations(l, li, 0, len(line.Glyphs), x, y, deco, color)
+			}
 		}
 	}
+	if buildCG != nil && !sys.Full() {
+		buildCG.layout = l
+		p.owner.text.glyphs = buildCG
+	}
+	p.rt.glyphReqs, p.rt.glyphImgs, p.rt.glyphVis = reqs[:0], imgs[:0], vis[:0]
 	if end := int32(len(p.s.Glyphs)); end > start {
 		gs.add(p, scene.Op{Kind: scene.OpGlyphs, Start: start, End: end})
 	}
@@ -1126,6 +1267,7 @@ func (p *Painter) textStrokes(l *text.Layout, x, y float32, color Color, ts text
 			continue
 		}
 		baseline := sys.Baseline((y+line.Baseline)*s + gs.dy)
+		spanCur := 0
 		for _, g := range line.Glyphs {
 			pen := (x+g.X)*s + gs.dx
 			width, stroke := ts.strokeWidth, ts.strokeColor
@@ -1134,7 +1276,7 @@ func (p *Painter) textStrokes(l *text.Layout, x, y float32, color Color, ts text
 			}
 			glyphShade := shade
 			if sp != nil {
-				k := sp.at(g.Cluster)
+				k := sp.atCursor(g.Cluster, &spanCur)
 				if c := sp.color(k, color); c != color {
 					glyphShade = text.ShadeOf(c.R, c.G, c.B)
 				}
@@ -1192,6 +1334,7 @@ func (p *Painter) textShadows(l *text.Layout, x, y float32, color Color, ts text
 	start := int32(len(p.s.Glyphs))
 	for li := range l.Lines {
 		line := &l.Lines[li]
+		spanCur := 0
 		for _, g := range line.Glyphs {
 			if g.Object {
 				continue
@@ -1199,7 +1342,7 @@ func (p *Painter) textShadows(l *text.Layout, x, y float32, color Color, ts text
 			sh := ts.shadow
 			glyphShade := shade
 			if sp != nil {
-				k := sp.at(g.Cluster)
+				k := sp.atCursor(g.Cluster, &spanCur)
 				c := sp.color(k, color)
 				if c.A == 0 {
 					continue // faded out, or hidden, with its glyph

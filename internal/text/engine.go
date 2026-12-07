@@ -222,10 +222,10 @@ func (d *deadFonts) add(native uintptr) {
 }
 
 // releaseDead releases the native fonts of the Fonts found unreachable
-// since it last ran.
-func (n *nativeFonts) releaseDead(release func(native uintptr)) {
+// since it last ran, and reports whether any were released.
+func (n *nativeFonts) releaseDead(release func(native uintptr)) bool {
 	if n.dead == nil {
-		return
+		return false
 	}
 	n.dead.mu.Lock()
 	dead := n.dead.native
@@ -234,6 +234,7 @@ func (n *nativeFonts) releaseDead(release func(native uintptr)) {
 	for _, native := range dead {
 		release(native)
 	}
+	return len(dead) > 0
 }
 
 // generic names the families "system-ui", "sans-serif", "serif" and

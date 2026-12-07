@@ -14,6 +14,10 @@ type ScrollState struct {
 	// MaxX and MaxY are as far as X and Y go, as the frame laid the content
 	// out: Y is MaxY at the end. The container sets them.
 	MaxX, MaxY float32
+	// PaintOnly, when true, tells the scroll-only repaint fast path that
+	// this ScrollState is only read during Draw (not during build), so
+	// scrolling may repaint without rebuilding the view.
+	PaintOnly bool
 
 	glide *scrollGlide
 }

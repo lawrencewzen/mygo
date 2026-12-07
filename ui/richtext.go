@@ -202,9 +202,10 @@ type spanCache struct {
 	// inside the text's included, and those encoded for the layout (see
 	// text.EncodeSpans); paints tells whether a span has a color, lines
 	// or a background, which paint the text in more than its color.
-	styles []text.Span
-	key    string
-	paints bool
+	styles    []text.Span
+	key       string
+	colorHash uint64
+	paints    bool
 	// inline holds the spans of a paragraph with elements inside it, its
 	// own and theirs, made again each frame (inlineSpans).
 	inline []Span
@@ -246,12 +247,22 @@ func (sc *spanCache) update(spans []Span) {
 	same := len(spans) == len(sc.styles) && sc.key != ""
 	end := 0
 	paints := false
+	var ch uint64 = 14695981039346656037
 	for i, s := range spans {
 		end += utf8.RuneCountInString(s.Text)
 		paints = paints || s.Color.A > 0 || s.colorSet || s.Underline || s.WavyUnderline || s.DottedUnderline || s.Strikethrough || s.Background.A > 0 || s.strokeSet || s.shadowSet || s.Shadow.color.A > 0
 		same = same && sc.styles[i] == spanStyle(s, end)
+		ch = (ch ^ uint64(end)) * 1099511628211
+		ch = (ch ^ uint64(s.Color.R)<<24 ^ uint64(s.Color.G)<<16 ^ uint64(s.Color.B)<<8 ^ uint64(s.Color.A)) * 1099511628211
+		if s.Color.wide != (wideRGB{}) {
+			ch = (ch ^ uint64(uint16(s.Color.wide[0])) ^ uint64(uint16(s.Color.wide[1]))<<16 ^ uint64(uint16(s.Color.wide[2]))<<32) * 1099511628211
+		}
+		if s.colorSet {
+			ch = (ch ^ 1) * 1099511628211
+		}
 	}
 	sc.paints = paints
+	sc.colorHash = ch
 	if same {
 		return
 	}
@@ -352,11 +363,21 @@ type spanPaint struct {
 }
 
 func newSpanPaint(spans []Span) *spanPaint {
-	sc := &spanCache{}
-	sc.update(spans)
-	if !sc.paints {
+	if len(spans) == 0 {
 		return nil
 	}
+	paints := false
+	for _, s := range spans {
+		if s.Color.A > 0 || s.colorSet || s.Underline || s.WavyUnderline || s.DottedUnderline || s.Strikethrough || s.Background.A > 0 || s.strokeSet || s.shadowSet || s.Shadow.color.A > 0 {
+			paints = true
+			break
+		}
+	}
+	if !paints {
+		return nil
+	}
+	var sc spanCache
+	sc.update(spans)
 	return &spanPaint{spans: spans, styles: sc.styles}
 }
 
@@ -394,6 +415,39 @@ func (sp *spanPaint) at(r int) int {
 		return -1
 	}
 	return lo
+}
+
+// atCursor is a monotonic fast path for at(r) along a line's glyphs.
+func (sp *spanPaint) atCursor(r int, cur *int) int {
+	n := len(sp.styles)
+	if n == 0 {
+		return -1
+	}
+	i := *cur
+	if i < 0 {
+		i = 0
+	}
+	if i < n {
+		if i > 0 && r < sp.styles[i-1].End {
+			i = sp.at(r)
+			*cur = i
+			return i
+		}
+		for i < n && sp.styles[i].End <= r {
+			i++
+		}
+		*cur = i
+		if i == n {
+			return -1
+		}
+		return i
+	}
+	if r < sp.styles[n-1].End {
+		i = sp.at(r)
+		*cur = i
+		return i
+	}
+	return -1
 }
 
 // color returns the color of span i, or c.
@@ -449,11 +503,12 @@ func (sp *spanPaint) strokes() bool {
 // and right, in DIPs from the left of the text.
 func (sp *spanPaint) runs(line *text.Line, fn func(k, i, j int, x0, x1 float32)) {
 	gs := line.Glyphs
+	cur := 0
 	for i := 0; i < len(gs); {
-		k := sp.at(gs[i].Cluster)
+		k := sp.atCursor(gs[i].Cluster, &cur)
 		x0, x1 := float32(math.MaxFloat32), float32(-math.MaxFloat32)
 		j := i
-		for ; j < len(gs) && sp.at(gs[j].Cluster) == k; j++ {
+		for ; j < len(gs) && sp.atCursor(gs[j].Cluster, &cur) == k; j++ {
 			x0, x1 = min(x0, gs[j].X), max(x1, gs[j].X+gs[j].Advance)
 		}
 		fn(k, i, j, x0, x1)

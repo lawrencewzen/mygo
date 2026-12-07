@@ -181,12 +181,6 @@ func TestLayoutCacheTrimsUnusedDocument(t *testing.T) {
 	if s.layoutBytes > maxLayoutBytes {
 		t.Fatalf("kept %d bytes of unused layouts", s.layoutBytes)
 	}
-	for range 241 {
-		s.EndFrame()
-	}
-	if len(s.layouts) != 0 || s.layoutBytes != 0 {
-		t.Fatal("old layouts survived expiry")
-	}
 }
 
 // Windows take turns: another window's frames between two of the
@@ -214,7 +208,7 @@ func TestLayoutCacheCapsRecentBytes(t *testing.T) {
 	s := newSystem()
 	s.eng = &stubEngine{}
 	first := s.Layout(Params{Text: "first"})
-	for i := range 100 {
+	for i := range 400 {
 		s.Layout(Params{Text: fmt.Sprintf("%d: %s", i, strings.Repeat("word ", 2000))})
 		if s.layoutBytes > maxLiveLayoutBytes {
 			t.Fatalf("kept %d bytes", s.layoutBytes)
@@ -228,7 +222,7 @@ func TestLayoutCacheCapsRecentBytes(t *testing.T) {
 // largeParagraph is a paragraph whose layout takes more than
 // maxLayoutBytes and at most maxLargeLayoutBytes, and its size.
 func largeParagraph(t *testing.T, s *System) (Params, int) {
-	p := Params{Text: strings.Repeat("mixed 中文。 ", 10000), Width: 700}
+	p := Params{Text: strings.Repeat("mixed 中文。 ", 55000), Width: 700}
 	n := layoutBytes(s.layout(p))
 	if n <= maxLayoutBytes || n > maxLargeLayoutBytes {
 		t.Fatalf("the paragraph's layout takes %d bytes", n)

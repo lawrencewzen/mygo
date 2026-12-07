@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 	"unsafe"
 
@@ -458,6 +459,7 @@ type System struct {
 	layouts        map[Params]*cached
 	oldest, newest *cached
 	layoutBytes    int
+	atlasGen       atomic.Uint64
 	frame          uint64
 	// made counts the layouts made (LayoutsMade), and gen the times the
 	// system forgot its layouts (Generation).
@@ -876,6 +878,7 @@ func (s *System) Preload() {
 // forgetAll lets go of the fonts and what refers to them.
 func (s *System) forgetAll(f fontForgetter) {
 	s.gen++
+	s.atlasGen.Add(1)
 	s.clearLayouts()
 	clear(s.marks)
 	clear(s.fonts)
@@ -927,7 +930,7 @@ func (s *System) EndFrame() {
 	for s.oldest != nil && s.overLayoutBudget(0) {
 		s.removeLayout(s.oldest)
 	}
-	for s.oldest != nil && s.frame-s.oldest.used > 240 {
+	for s.oldest != nil && s.frame-s.oldest.used > 3600 {
 		s.removeLayout(s.oldest)
 	}
 }
@@ -1095,10 +1098,10 @@ func unwrappedParams(p Params) Params {
 // within the live budget beside the layouts recent frames used.
 const (
 	liveLayoutFrames    = 8
-	maxLiveLayoutBytes  = 64 << 20
-	maxLayoutBytes      = 8 << 20
+	maxLiveLayoutBytes  = 128 << 20
+	maxLayoutBytes      = 32 << 20
 	maxLargeLayoutBytes = maxLiveLayoutBytes / 2
-	maxLayouts          = 4096
+	maxLayouts          = 8192
 )
 
 // roomBesideLive tells whether n more bytes fit within the live budget by
@@ -1137,7 +1140,10 @@ func layoutBytes(c *cached) int {
 	n += (len(l.Runes) + 1) * int(unsafe.Sizeof(int(0)))
 	for _, line := range l.Lines {
 		n += cap(line.Glyphs) * int(unsafe.Sizeof(Glyph{}))
-		n += (line.End - line.Start + 1) * 2 * int(unsafe.Sizeof(float32(0))+unsafe.Sizeof(caretStop{}))
+		if len(line.carets) > 0 {
+			n += (cap(line.carets) + cap(line.upstream)) * int(unsafe.Sizeof(float32(0)))
+			n += cap(line.stops) * int(unsafe.Sizeof(caretStop{}))
+		}
 	}
 	return n
 }

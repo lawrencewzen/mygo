@@ -579,11 +579,13 @@ func TestHeldText(t *testing.T) {
 	copied := *e.tl
 	copied.Height += 10
 	held.at[i] = &copied
+	e.st.lay.ok = false
 	tt.Frame()
 	if e := keyed(tt, 1); e.tl != &copied || e.h != copied.Height {
 		t.Fatalf("laid out again, the row's text took %p (%v high), not the layout held, %v high", e.tl, e.h, copied.Height)
 	}
 	held.gen++
+	e.st.lay.ok = false
 	tt.Frame()
 	if e := keyed(tt, 1); e.tl == &copied || e.h == copied.Height {
 		t.Errorf("the text system's generation changed, and the row's text kept the layout held")

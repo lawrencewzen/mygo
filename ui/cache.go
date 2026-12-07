@@ -1,6 +1,10 @@
 package ui
 
-import "github.com/egoist/mygo/internal/scene"
+import (
+	"time"
+
+	"github.com/egoist/mygo/internal/scene"
+)
 
 // Cache keeps what the element paints, with its children, in a bitmap of
 // the GPU that frames draw as one image, as Flutter's RepaintBoundary and
@@ -39,6 +43,14 @@ import "github.com/egoist/mygo/internal/scene"
 // resampled, and shows a little softer than the shapes it holds would.
 func (e *node) Cache() *node { e.cache = keptLayer{}; return e }
 
+// CacheVersion is like Cache, but skips repainting and scene diffing
+// altogether when ver (non-zero), layer size, scale, and text atlas
+// generation match the last painted layer (and nothing inside animated).
+func (e *node) CacheVersion(ver uint64) *node {
+	e.cache = keptLayer{ver: ver, hasVer: ver != 0}
+	return e
+}
+
 // layerKeeper renders an element's layer only when what it paints
 // changed (Cache): the methods are linked into apps that use it alone.
 type layerKeeper interface {
@@ -46,11 +58,14 @@ type layerKeeper interface {
 	// what it and those inside it paint around it.
 	area(e *node) Rect
 	// draw draws cv as Canvas.drawPart does, unless what fn paints is what
-	// it painted last.
-	draw(cv *Canvas, p *Painter, scale float32, w, h int, fn func(cp *Painter))
+	// it painted last. It reports whether a versioned cache hit skipped painting.
+	draw(cv *Canvas, p *Painter, scale float32, w, h int, fn func(cp *Painter)) bool
 }
 
-type keptLayer struct{}
+type keptLayer struct {
+	ver    uint64
+	hasVer bool
+}
 
 func (keptLayer) area(e *node) Rect {
 	box := Rect{e.x, e.y, e.w, e.h}
@@ -99,19 +114,56 @@ func (keptLayer) area(e *node) Rect {
 // is drawn with changed: the last scene, which differ remembers, and
 // another to paint the next into.
 type layerCache struct {
-	spare  *scene.Scene
-	differ scene.Differ
+	spare      *scene.Scene
+	differ     scene.Differ
+	hasVer     bool
+	ver        uint64
+	w, h       int
+	scale      float32
+	atlasGen   uint64
+	theme      Theme
+	textParams scene.TextParams
+	hadAnim    bool
+	painted    bool
 }
 
-func (keptLayer) draw(cv *Canvas, p *Painter, scale float32, w, h int, fn func(cp *Painter)) {
+func (kl keptLayer) draw(cv *Canvas, p *Painter, scale float32, w, h int, fn func(cp *Painter)) bool {
 	c := cv.cache
 	if c == nil {
 		c = &layerCache{spare: &scene.Scene{}}
 		cv.cache = c
 	}
+	atlasGen := p.rt.text.AtlasGen()
+	th := *p.Theme()
+	tp := p.s.Text
+	if kl.hasVer && c.hasVer && c.ver == kl.ver && c.w == w && c.h == h &&
+		c.scale == scale && c.atlasGen == atlasGen && c.theme == th &&
+		c.textParams == tp && !c.hadAnim && c.painted {
+		return true
+	}
 	last := cv.img.Scene
 	cv.img.Scene = c.spare
+	savedAnim, savedRepaint, savedAt := p.rt.animating, p.rt.repainting, p.rt.repaintAt
+	savedFull, savedRate := p.rt.repaintFull, p.rt.repaintRate
+	p.rt.animating, p.rt.repainting, p.rt.repaintAt = false, false, time.Time{}
+	p.rt.repaintFull, p.rt.repaintRate = false, 0
 	cv.paint(p, scale, w, h, fn)
+	hadAnim := p.rt.animating || p.rt.repainting || !p.rt.repaintAt.IsZero() || p.rt.text.Full()
+	if savedAnim {
+		p.rt.animating = true
+	}
+	if savedRepaint {
+		p.rt.repainting = true
+	}
+	if !savedAt.IsZero() && (p.rt.repaintAt.IsZero() || savedAt.Before(p.rt.repaintAt)) {
+		p.rt.repaintAt = savedAt
+	}
+	if savedFull {
+		p.rt.repaintFull = true
+	}
+	if savedRate != 0 && (p.rt.repaintRate == 0 || savedRate > p.rt.repaintRate) {
+		p.rt.repaintRate = savedRate
+	}
 	s := cv.img.Scene
 	c.spare = last
 	// Kept, the scene is that of the frame all the same, whose glyphs the
@@ -121,4 +173,7 @@ func (keptLayer) draw(cv *Canvas, p *Painter, scale float32, w, h int, fn func(c
 	if !known || len(damage) > 0 || s.Scale != last.Scale || s.Drawn != last.Drawn {
 		cv.drawn(p)
 	}
+	c.hasVer, c.ver, c.w, c.h, c.scale, c.atlasGen = kl.hasVer, kl.ver, w, h, scale, atlasGen
+	c.theme, c.textParams, c.hadAnim, c.painted = th, tp, hadAnim, true
+	return false
 }

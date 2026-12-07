@@ -122,22 +122,44 @@ func (d *Differ) Diff(s *Scene) ([]image.Rectangle, bool) {
 	d.pre, d.suf, d.n, d.m = pre, suf, n, m
 	d.diffed = true
 	d.damage = d.damage[:0]
+	frameArea := s.Width * s.Height
 	if n == m {
+		many := n-pre-suf > 64
 		for k := pre; k < n-suf; k++ {
 			if !same(k, k) {
 				d.damage = addRect(d.damage, d.bounds[k])
 				d.damage = addRect(d.damage, d.next[k])
+				if many && frameArea > 0 && damagePixels(d.damage)*2 >= frameArea {
+					return nil, false
+				}
 			}
 		}
 	} else {
+		many := (n-pre-suf)+(m-pre-suf) > 64
 		for i := pre; i < n-suf; i++ {
 			d.damage = addRect(d.damage, d.bounds[i])
+			if many && frameArea > 0 && damagePixels(d.damage)*2 >= frameArea {
+				return nil, false
+			}
 		}
 		for j := pre; j < m-suf; j++ {
 			d.damage = addRect(d.damage, d.next[j])
+			if many && frameArea > 0 && damagePixels(d.damage)*2 >= frameArea {
+				return nil, false
+			}
 		}
 	}
 	return d.damage, true
+}
+
+func damagePixels(rs []image.Rectangle) int {
+	n := 0
+	for _, r := range rs {
+		if r.Max.X > r.Min.X && r.Max.Y > r.Min.Y {
+			n += (r.Max.X - r.Min.X) * (r.Max.Y - r.Min.Y)
+		}
+	}
+	return n
 }
 
 // Match returns the op of the last scene that op j of the scene Diff was

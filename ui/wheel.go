@@ -81,7 +81,8 @@ func (rt *engine) wheelScroll(s *state, dx, dy float32) {
 	if dy != 0 {
 		g.y.retarget(wheelTurn(&g.y, dy, float64(s.scrollY), &g.doneY), wheelAnimation)
 	}
-	rt.requestFrame()
+	rt.noteScrolled(s.id)
+	rt.askScrollFrame()
 }
 
 // wheelTurn returns the target for a notch of d on ch, scrolled to actual:
@@ -121,6 +122,9 @@ func (rt *engine) glideWheels(now time.Time) {
 		dx, dy := g.x.value-g.doneX, g.y.value-g.doneY
 		g.doneX, g.doneY = g.x.value, g.y.value
 		moved := scrollBy(s, float32(dx), float32(dy))
+		if moved {
+			rt.noteScrolled(s.id)
+		}
 		if !moved && (dx != 0 || dy != 0) || !g.x.moving && !g.x.pending && !g.y.moving && !g.y.pending {
 			// At the end of the content, or there.
 			s.wheel = nil
