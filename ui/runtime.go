@@ -211,9 +211,12 @@ type engine struct {
 	// every state in a map. A state Key gave another identity (unlook)
 	// may be in built still, or twice: what visits it checks it is the
 	// pass's.
-	built      []*state
-	nbuilt     int
-	builtCheck map[*state]bool // checkBuilt's
+	built       []*state
+	nbuilt      int
+	prevBuilt   []*state
+	prevKept    map[uint64]bool
+	prevDragSrc uint64
+	builtCheck  map[*state]bool // checkBuilt's
 	// builtSnap is what the view built, the checkBuilt of the tests: its
 	// own of the engine's, as Testers check their frames in parallel.
 	builtSnap *builtSnapshot
@@ -846,6 +849,7 @@ func (rt *engine) runFrame() {
 			rt.painted = [3]float32{w, h, scale}
 		}
 		rt.nextRegs = rt.nextRegs[:0]
+		rt.kept, rt.prevKept = rt.prevKept, rt.kept
 		clear(rt.kept)
 		rt.stack.router = nil // the pass's Router tells
 		rt.c.reset(now, appW, rt.insp.contentHeight(w, h))
@@ -1588,65 +1592,26 @@ func (rt *engine) prune() {
 	if len(rt.exits) > 0 {
 		rt.exitsEnded()
 	}
-	for id, s := range rt.states {
-		if rt.nbuilt == len(rt.states) {
-			// The pass built every state: none to forget.
-			break
-		}
-		if s.seen != rt.frame || s.pass != rt.pass {
-			if rt.draggingFrom(id) {
-				// The source of a value dragged within the window, as one
-				// in a view that went away: the press goes on dragging
-				// it, until it is let go of, to drop it.
-				continue
+	if rt.nbuilt != len(rt.states) {
+		canSkipFullSweep := len(rt.prevBuilt) > 0 && sameKept(rt.kept, rt.prevKept) && (rt.prevDragSrc == 0 || (rt.drag != nil && rt.drag.src == rt.prevDragSrc))
+		if canSkipFullSweep {
+			for _, s := range rt.prevBuilt {
+				if s == nil || (s.seen == rt.frame && s.pass == rt.pass) {
+					continue
+				}
+				if rt.states[s.id] != s {
+					continue
+				}
+				rt.pruneOne(s.id, s)
 			}
-			if !rt.keptAlive(s) {
-				if s.textAdapter != nil {
-					s.textAdapter.release()
+		} else {
+			for id, s := range rt.states {
+				if rt.nbuilt == len(rt.states) {
+					// The pass built every state: none to forget.
+					break
 				}
-				if s.closes != nil {
-					rt.dropCloses(s)
-				}
-				delete(rt.states, id)
-				if rt.scrollDrag.st == s {
-					rt.scrollDrag.st = nil
-				}
-				if rt.pressEnded == s {
-					rt.pressEnded = nil
-				}
-				// Recycle the state itself, without keeping the editor,
-				// local resources or callbacks of the element that went.
-				*s = state{text: s.text.emptied()}
-				if len(rt.free) < maxFree {
-					rt.free = append(rt.free, s)
-				}
-			} else {
-				// Retained off-screen state: release ephemeral input/scroll/GPU
-				// resources while keeping local AST/text caches.
-				if rt.scrollDrag.st == s {
-					rt.scrollDrag.st = nil
-				}
-				if rt.pressEnded == s {
-					rt.pressEnded = nil
-				}
-				s.clicks, s.quietClicks, s.rightClicks, s.doubleClicks = 0, 0, 0, 0
-				s.pressX, s.pressY, s.dragX, s.dragY = 0, 0, 0, 0
-				s.pressed, s.pressPending, s.released, s.canceled = false, false, false, false
-				s.releaseLater = struct {
-					due, released       bool
-					canceled            bool
-					x, y                float32
-					clicks, rightClicks int
-					quietClicks         int
-					clickMods           Modifiers
-				}{}
-				s.dropped, s.droppedValue, s.hasDropped = nil, nil, false
-				s.typed, s.typing = "", false
-				s.wheel = nil
-				s.effectLayer = nil
-				if s.textAdapter != nil {
-					s.textAdapter.release()
-					s.textAdapter = nil
+				if s.seen != rt.frame || s.pass != rt.pass {
+					rt.pruneOne(id, s)
 				}
 			}
 		}
@@ -1655,6 +1620,83 @@ func (rt *engine) prune() {
 	// The focus does not stay in a page kept out of sight.
 	if s := rt.states[rt.focused]; s != nil && (s.seen != rt.frame || s.pass != rt.pass) {
 		rt.focused = 0
+	}
+	clear(rt.prevBuilt)
+	rt.prevBuilt = append(rt.prevBuilt[:0], rt.built...)
+	if rt.drag != nil {
+		rt.prevDragSrc = rt.drag.src
+	} else {
+		rt.prevDragSrc = 0
+	}
+}
+
+func sameKept(a, b map[uint64]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for id := range a {
+		if !b[id] {
+			return false
+		}
+	}
+	return true
+}
+
+func (rt *engine) pruneOne(id uint64, s *state) {
+	if rt.draggingFrom(id) {
+		// The source of a value dragged within the window, as one
+		// in a view that went away: the press goes on dragging
+		// it, until it is let go of, to drop it.
+		return
+	}
+	if !rt.keptAlive(s) {
+		if s.textAdapter != nil {
+			s.textAdapter.release()
+		}
+		if s.closes != nil {
+			rt.dropCloses(s)
+		}
+		delete(rt.states, id)
+		if rt.scrollDrag.st == s {
+			rt.scrollDrag.st = nil
+		}
+		if rt.pressEnded == s {
+			rt.pressEnded = nil
+		}
+		// Recycle the state itself, without keeping the editor,
+		// local resources or callbacks of the element that went.
+		*s = state{text: s.text.emptied()}
+		if len(rt.free) < maxFree {
+			rt.free = append(rt.free, s)
+		}
+		return
+	}
+	// Retained off-screen state: release ephemeral input/scroll/GPU
+	// resources while keeping local AST/text caches.
+	if rt.scrollDrag.st == s {
+		rt.scrollDrag.st = nil
+	}
+	if rt.pressEnded == s {
+		rt.pressEnded = nil
+	}
+	s.clicks, s.quietClicks, s.rightClicks, s.doubleClicks = 0, 0, 0, 0
+	s.pressX, s.pressY, s.dragX, s.dragY = 0, 0, 0, 0
+	s.pressed, s.pressPending, s.released, s.canceled = false, false, false, false
+	s.releaseLater = struct {
+		due, released       bool
+		canceled            bool
+		x, y                float32
+		clicks, rightClicks int
+		quietClicks         int
+		clickMods           Modifiers
+	}{}
+	s.dropped, s.droppedValue, s.hasDropped = nil, nil, false
+	s.typed, s.typing = "", false
+	s.wheel = nil
+	s.effectLayer = nil
+	if s.textAdapter != nil {
+		s.textAdapter.release()
+		s.textAdapter = nil
 	}
 }
 

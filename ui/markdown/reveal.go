@@ -22,6 +22,11 @@ type Reveal struct {
 	// Fade is how long text takes to fade in: 300 ms when zero, none when
 	// negative, nor when the desktop asks for less motion.
 	Fade time.Duration
+	// MaxFPS caps how often reveal and fade redraws run while streaming:
+	// 0 uses c.AnimationFrame() at display refresh rate; >0 paces redraws
+	// with c.After(time.Second/time.Duration(MaxFPS)), while still rendering
+	// immediately when new source text arrives.
+	MaxFPS int
 }
 
 // RevealUnit is what Reveal shows at a time.
@@ -109,8 +114,12 @@ func (rs *revealState) step(c *ui.Context, src string, streaming bool, r *Reveal
 		rs.last = now
 		return rs.shown, false
 	}
+	maxDT := 100 * time.Millisecond
+	if r.MaxFPS > 0 {
+		maxDT = max(maxDT, 2*(time.Second/time.Duration(r.MaxFPS)))
+	}
 	dt := now.Sub(rs.last)
-	if rs.last.IsZero() || dt > 100*time.Millisecond {
+	if rs.last.IsZero() || dt > maxDT {
 		dt = 16 * time.Millisecond
 	}
 	rs.last = now
@@ -213,6 +222,47 @@ func unitEnd(src string, i, limit int, u RevealUnit) int {
 // or nil when nothing fades.
 func (rs *revealState) fader(c *ui.Context, r *Reveal) func(src int) float32 {
 	return rs.fadeAt(c.Now(), c.Preferences().ReduceMotion, r)
+}
+
+func (rs *revealState) fadeRange(c *ui.Context, r *Reveal) func(src, end int) (float32, bool) {
+	return rs.fadeRangeAt(c.Now(), c.Preferences().ReduceMotion, r)
+}
+
+func (rs *revealState) fadeRangeAt(now time.Time, reduceMotion bool, r *Reveal) func(src, end int) (float32, bool) {
+	if len(rs.marks) == 0 || reduceMotion || (r != nil && r.Fade < 0) {
+		return nil
+	}
+	fade := rs.fade
+	if fade <= 0 {
+		fade = 300 * time.Millisecond
+	}
+	marks := rs.marks
+	alphaAt := func(mark revealMark) float32 {
+		age := now.Sub(mark.t)
+		a := float32(age) / float32(fade)
+		return min(1, float32(int(easeOut(a)*16))/16)
+	}
+	return func(src, end int) (float32, bool) {
+		if end <= marks[0].at {
+			return 1, true
+		}
+		if src >= marks[len(marks)-1].at {
+			return alphaAt(marks[len(marks)-1]), true
+		}
+		lo, hi := 0, len(marks)
+		for lo < hi {
+			m := (lo + hi) / 2
+			if marks[m].at <= src {
+				lo = m + 1
+			} else {
+				hi = m
+			}
+		}
+		if lo == 0 || (lo < len(marks) && end > marks[lo].at) {
+			return 0, false
+		}
+		return alphaAt(marks[lo-1]), true
+	}
 }
 
 func (rs *revealState) fadeAt(now time.Time, reduceMotion bool, r *Reveal) func(src int) float32 {

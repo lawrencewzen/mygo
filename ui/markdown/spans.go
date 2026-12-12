@@ -79,9 +79,10 @@ type spanBuilder struct {
 	block int
 	in    []parser.Inline
 	p     *para
-	cur   *piece
-	fade  func(src int) float32 // the opacity of text at a source offset, while revealing
-	style spanStyle
+	cur       *piece
+	fade      func(src int) float32                   // the opacity of text at a source offset, while revealing
+	fadeRange func(src, end int) (float32, bool)       // O(1)/uniform opacity check for a source range
+	style     spanStyle
 	// html is the stack of inline HTML tags open, as <b>.
 	html []string
 	// notes numbers footnotes by their definitions' order.
@@ -128,6 +129,12 @@ func (sb *spanBuilder) add(text string, src, end int, exact bool, s spanStyle, l
 		return
 	}
 	if sb.fade != nil && exact {
+		if sb.fadeRange != nil {
+			if a, uniform := sb.fadeRange(src, src+len(text)); uniform {
+				sb.addSpan(text, src, src+len(text), exact, s, link, a)
+				return
+			}
+		}
 		// Text revealed at different times fades in on its own: cut it
 		// where its opacity changes.
 		for len(text) > 0 {

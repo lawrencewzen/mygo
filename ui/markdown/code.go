@@ -179,6 +179,9 @@ func (b *CodeBlockView) Body(c *ui.Context) ui.Element {
 				if !st.o.WrapCode {
 					el.NoWrap()
 				}
+				if st.transient && k == len(cs.chunks)-1 && st.doc.Block(b.Index).End >= len(st.doc.Source()) {
+					el.TransientText()
+				}
 				st.note(el.ID(), b.Index, k*chunkLines)
 			}
 		})

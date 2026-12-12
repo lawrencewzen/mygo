@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo/internal/l10n"
 	"github.com/egoist/mygo/ui"
@@ -237,6 +238,8 @@ type viewState struct {
 	notes         map[string]int
 	sb            spanBuilder
 	fade          func(src int) float32
+	fadeRange     func(src, end int) (float32, bool)
+	transient     bool
 	// nested are the views with ShareSelection built within this one's
 	// blocks, whose text this one's selection holds, for copying it as
 	// Markdown; cur is the block being built, which a nested view is
@@ -334,6 +337,8 @@ func build(c *ui.Context, src string, o *Options, streaming bool) ui.Element {
 	}
 	st.anchor, st.anchorVersion = o.Anchor, o.AnchorVersion
 	st.fade = st.reveal.fader(c, o.Reveal)
+	st.fadeRange = st.reveal.fadeRange(c, o.Reveal)
+	st.transient = streaming || revealing || st.reveal.fading()
 
 	root.FontSize(th.FontSize).LineHeight(th.LineHeight).TextColor(th.Text)
 	if th.Font != "" {
@@ -368,7 +373,11 @@ func build(c *ui.Context, src string, o *Options, streaming bool) ui.Element {
 		st.footnotes(c)
 	})
 	if revealing || st.reveal.fading() {
-		c.AnimationFrame()
+		if o.Reveal != nil && o.Reveal.MaxFPS > 0 {
+			c.After(time.Second / time.Duration(o.Reveal.MaxFPS))
+		} else {
+			c.AnimationFrame()
+		}
 	}
 	return root
 }
@@ -585,6 +594,7 @@ func (st *viewState) para(i int, base spanStyle) *para {
 	sb := &st.sb
 	sb.block = i
 	sb.fade = st.fade
+	sb.fadeRange = st.fadeRange
 	sb.notes = st.noteNumber
 	sb.math = st.o.InlineMath
 	sb.linkIcon = st.o.LinkIcon
@@ -667,9 +677,12 @@ func (st *viewState) paragraph(c *ui.Context, i int, base spanStyle) ui.Element 
 	if len(ps) > 0 {
 		el.Children(func() {
 			for k := range ps {
-				st.piece(c, i, &ps[k])
+				st.piece(c, i, &ps[k], st.transient && (p.fading || st.doc.Block(i).End >= len(st.doc.Source()) || st.doc.Block(i).Healed()))
 			}
 		})
+	}
+	if st.transient && (p.fading || st.doc.Block(i).End >= len(st.doc.Source()) || st.doc.Block(i).Healed()) {
+		el.TransientText()
 	}
 	if objects := p.objects; len(objects) > 0 {
 		el.DrawObjects(func(pa *ui.Painter, at int, r ui.Rect) {
@@ -683,15 +696,23 @@ func (st *viewState) paragraph(c *ui.Context, i int, base spanStyle) ui.Element 
 }
 
 // piece builds a link, or text after one, within a paragraph.
-func (st *viewState) piece(c *ui.Context, block int, pc *piece) {
+func (st *viewState) piece(c *ui.Context, block int, pc *piece, transient bool) {
 	switch {
 	case pc.link == -1:
-		ui.RichText(c, pc.spans...)
+		el := ui.RichText(c, pc.spans...)
+		if transient {
+			el.TransientText()
+		}
 	case pc.link < -1:
 		// A footnote reference: it scrolls to the footnote.
 		in := st.doc.Inlines(block)[-2-pc.link]
 		l := ui.Link(c, "", "")
-		l.Children(func() { ui.RichText(c, pc.spans...) })
+		l.Children(func() {
+			el := ui.RichText(c, pc.spans...)
+			if transient {
+				el.TransientText()
+			}
+		})
 		if l.Clicked() {
 			if i, ok := st.doc.Footnote(in.Text); ok {
 				st.scrollTo = i
@@ -704,7 +725,12 @@ func (st *viewState) piece(c *ui.Context, block int, pc *piece) {
 			// or code, which Options.CodeLink did.
 			in.Dest, in.Auto = pc.dest, true
 		}
-		st.link(c, &in, func() { ui.RichText(c, pc.spans...) })
+		st.link(c, &in, func() {
+			el := ui.RichText(c, pc.spans...)
+			if transient {
+				el.TransientText()
+			}
+		})
 	}
 }
 

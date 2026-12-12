@@ -356,6 +356,7 @@ type layoutStyle struct {
 	keepSpaces bool
 	middle     bool
 	cutStart   bool
+	transient  bool
 }
 
 // Element is a node of a frame's user interface. The functions that create
@@ -2034,6 +2035,11 @@ func (e *node) Pretty() *node {
 // the padding a monospaced column is aligned with. Without it spaces
 // ending a line take no room, as with white-space: normal.
 func (e *node) PreserveSpaces() *node { e.keepSpaces = true; return e }
+
+// TransientText marks the element's text as one-shot (such as a streaming
+// reply's growing prefix) so its layout does not evict static entries from
+// the shared text cache.
+func (e *node) TransientText() *node { e.transient = true; return e }
 
 // Ellipsis sets what ends text that MaxLines or SingleLine cuts, "…" by
 // default.

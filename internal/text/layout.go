@@ -155,6 +155,10 @@ type Params struct {
 	// Spans styles runs of the text apart from Style, as EncodeSpans
 	// writes them.
 	Spans string
+	// Transient marks one-shot text (such as a streaming reply's growing
+	// prefix) whose layout should not evict static entries from the shared
+	// layout cache.
+	Transient bool
 }
 
 // Span styles the runes of a text before End, after those of the spans
@@ -456,9 +460,11 @@ type System struct {
 
 	// Layouts are kept by recency within a memory budget, not by how
 	// many frames a scrolling window has drawn.
-	layouts        map[Params]*cached
-	oldest, newest *cached
-	layoutBytes    int
+	layouts          map[Params]*cached
+	oldest, newest   *cached
+	layoutBytes      int
+	transientLayouts map[Params]*cached
+	tOldest, tNewest *cached
 	atlasGen       atomic.Uint64
 	frame          uint64
 	// made counts the layouts made (LayoutsMade), and gen the times the
@@ -933,6 +939,9 @@ func (s *System) EndFrame() {
 	for s.oldest != nil && s.frame-s.oldest.used > 3600 {
 		s.removeLayout(s.oldest)
 	}
+	for s.tOldest != nil && s.frame-s.tOldest.used > liveLayoutFrames {
+		s.removeTransientLayout(s.tOldest)
+	}
 }
 
 // ReleaseShaping lets go of what the engine keeps of text shaped lately, for
@@ -959,13 +968,23 @@ func (s *System) LayoutFrom(l *Layout, p Params) *Layout {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.takeAppFonts()
-	if c, ok := s.layouts[p]; ok {
+	if p.Transient {
+		if c, ok := s.transientLayouts[p]; ok {
+			s.useTransientLayout(c)
+			return &c.layout
+		}
+	} else if c, ok := s.layouts[p]; ok {
 		s.useLayout(c)
 		return &c.layout
 	}
 	if l == nil || !alike(l, p) {
 		l = nil
-		if u, ok := s.layouts[unwrappedParams(p)]; ok && p.Width > 0 && alike(&u.layout, p) {
+		if p.Transient {
+			if u, ok := s.transientLayouts[unwrappedParams(p)]; ok && p.Width > 0 && alike(&u.layout, p) {
+				s.useTransientLayout(u)
+				l = &u.layout
+			}
+		} else if u, ok := s.layouts[unwrappedParams(p)]; ok && p.Width > 0 && alike(&u.layout, p) {
 			s.useLayout(u)
 			l = &u.layout
 		}
@@ -987,6 +1006,19 @@ func (s *System) LayoutFrom(l *Layout, p Params) *Layout {
 		p.Style.Lang = strings.Clone(p.Style.Lang)
 		c = s.layout(p)
 		c.bytes = layoutBytes(c)
+	}
+	if p.Transient {
+		if c.bytes <= maxLayoutBytes {
+			if s.transientLayouts == nil {
+				s.transientLayouts = make(map[Params]*cached, maxTransientLayouts)
+			}
+			for s.tOldest != nil && len(s.transientLayouts) >= maxTransientLayouts {
+				s.removeTransientLayout(s.tOldest)
+			}
+			s.transientLayouts[c.layout.Params] = c
+			s.useTransientLayout(c)
+		}
+		return &c.layout
 	}
 	// A large paragraph is kept only where it fits next to the layouts
 	// recent frames used: evicting those for it would have the ordinary
@@ -1102,6 +1134,7 @@ const (
 	maxLayoutBytes      = 32 << 20
 	maxLargeLayoutBytes = maxLiveLayoutBytes / 2
 	maxLayouts          = 8192
+	maxTransientLayouts = 64
 )
 
 // roomBesideLive tells whether n more bytes fit within the live budget by
@@ -1148,50 +1181,67 @@ func layoutBytes(c *cached) int {
 	return n
 }
 
-func (s *System) unlinkLayout(c *cached) {
+func unlinkFrom(oldest, newest **cached, c *cached) {
 	if c.prev != nil {
 		c.prev.next = c.next
 	} else {
-		s.oldest = c.next
+		*oldest = c.next
 	}
 	if c.next != nil {
 		c.next.prev = c.prev
 	} else {
-		s.newest = c.prev
+		*newest = c.prev
 	}
 	// Returned layouts may outlive the cache. Do not let them retain it.
 	c.prev, c.next = nil, nil
 }
 
-func (s *System) useLayout(c *cached) {
-	c.used = s.frame
-	if s.newest == c {
+func useIn(oldest, newest **cached, frame uint64, c *cached) {
+	c.used = frame
+	if *newest == c {
 		return
 	}
-	if c.prev != nil || c.next != nil || s.oldest == c {
-		s.unlinkLayout(c)
+	if c.prev != nil || c.next != nil || *oldest == c {
+		unlinkFrom(oldest, newest, c)
 	}
-	c.prev = s.newest
-	if s.newest != nil {
-		s.newest.next = c
+	c.prev = *newest
+	if *newest != nil {
+		(*newest).next = c
 	} else {
-		s.oldest = c
+		*oldest = c
 	}
-	s.newest = c
+	*newest = c
+}
+
+func (s *System) useLayout(c *cached) {
+	useIn(&s.oldest, &s.newest, s.frame, c)
 }
 
 func (s *System) removeLayout(c *cached) {
-	s.unlinkLayout(c)
+	unlinkFrom(&s.oldest, &s.newest, c)
 	delete(s.layouts, c.layout.Params)
 	s.layoutBytes -= c.bytes
 }
 
+func (s *System) useTransientLayout(c *cached) {
+	useIn(&s.tOldest, &s.tNewest, s.frame, c)
+}
+
+func (s *System) removeTransientLayout(c *cached) {
+	unlinkFrom(&s.tOldest, &s.tNewest, c)
+	delete(s.transientLayouts, c.layout.Params)
+}
+
 func (s *System) clearLayouts() {
 	for s.oldest != nil {
-		s.unlinkLayout(s.oldest)
+		unlinkFrom(&s.oldest, &s.newest, s.oldest)
 	}
 	clear(s.layouts)
 	s.layoutBytes = 0
+	for s.tOldest != nil {
+		unlinkFrom(&s.tOldest, &s.tNewest, s.tOldest)
+	}
+	clear(s.transientLayouts)
 }
 
 // LayoutsMade returns how many layouts the system has made, those Layout
