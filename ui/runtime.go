@@ -834,6 +834,7 @@ func (rt *engine) runFrame() {
 	// The elements are built anew: their journal goes.
 	rt.journal.reset()
 	focused := rt.focused
+	rt.kept, rt.prevKept = rt.prevKept, rt.kept
 	// An event handled while building (a click, an edit) may change what
 	// was built before it: build again, so the frame shows the outcome.
 	for pass := 0; pass < 3; pass++ {
@@ -849,7 +850,6 @@ func (rt *engine) runFrame() {
 			rt.painted = [3]float32{w, h, scale}
 		}
 		rt.nextRegs = rt.nextRegs[:0]
-		rt.kept, rt.prevKept = rt.prevKept, rt.kept
 		clear(rt.kept)
 		rt.stack.router = nil // the pass's Router tells
 		rt.c.reset(now, appW, rt.insp.contentHeight(w, h))
@@ -1593,7 +1593,7 @@ func (rt *engine) prune() {
 		rt.exitsEnded()
 	}
 	if rt.nbuilt != len(rt.states) {
-		canSkipFullSweep := len(rt.prevBuilt) > 0 && sameKept(rt.kept, rt.prevKept) && (rt.prevDragSrc == 0 || (rt.drag != nil && rt.drag.src == rt.prevDragSrc))
+		canSkipFullSweep := rt.pass == 0 && len(rt.prevBuilt) > 0 && sameKept(rt.kept, rt.prevKept) && (rt.prevDragSrc == 0 || (rt.drag != nil && rt.drag.src == rt.prevDragSrc))
 		if canSkipFullSweep {
 			for _, s := range rt.prevBuilt {
 				if s == nil || (s.seen == rt.frame && s.pass == rt.pass) {
