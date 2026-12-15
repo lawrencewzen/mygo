@@ -70,7 +70,7 @@ type options struct {
 	// keepScrollbars shows the thumbs with the pointer away, and
 	// hideScrollbars shows no bars, nor keeps their room (KeepScrollbars,
 	// NoScrollbars). scrollbar is how the bars look (Scrollbar).
-	keepScrollbars, hideScrollbars bool
+	keepScrollbars, hideScrollbars, hideCaretMarker bool
 	scrollbar                      ui.ScrollbarStyle
 	// minDigits is how many digits the gutter has room for at least.
 	minDigits int

@@ -77,8 +77,11 @@ type State struct {
 	// NoScrollbars takes the scroll bars away, with the marks of changes,
 	// matches and diagnostics on them, and their room, which goes to the
 	// text; the wheel, the keys and SetScrollY still scroll it.
-	KeepScrollbars bool
-	NoScrollbars   bool
+	KeepScrollbars  bool
+	NoScrollbars    bool
+	// HideCaretMarker hides the horizontal tick mark of each caret on
+	// the vertical scroll bar.
+	HideCaretMarker bool
 	// Scrollbar styles the editor's scroll bars, as a theme's
 	// ScrollbarStyle does: their track and thumb colors, the widths of
 	// their bars and thumbs, their corners and shortest thumb. Its zero
@@ -258,7 +261,7 @@ func (st *State) options() options {
 		wrap: st.SoftWrap, wrapColumn: st.WrapColumn, lineNumbers: st.LineNumbers, whitespace: st.Whitespace,
 		wrapGuides: st.WrapGuides, indentGuides: !st.NoIndentGuides,
 		scrollPastEnd: !st.NoScrollPastEnd && !st.FitContent, scrollMargin: scrollMargin,
-		keepScrollbars: st.KeepScrollbars, hideScrollbars: st.NoScrollbars, scrollbar: st.Scrollbar,
+		keepScrollbars: st.KeepScrollbars, hideScrollbars: st.NoScrollbars, hideCaretMarker: st.HideCaretMarker, scrollbar: st.Scrollbar,
 		autoClose: !st.NoAutoClose, folding: !st.NoFolding, activeLine: !st.NoActiveLine, cursorShape: st.CursorShape, fitContent: st.FitContent,
 		placeholder: st.Placeholder, label: st.Label, theme: st.Theme, bindings: st.Bindings, gutterMarks: st.GutterMarks,
 		backgrounds: st.LineBackgrounds, textBgs: st.TextBackgrounds, diffBase: st.DiffBase, onCompletion: st.OnCompletion, onHover: st.OnHover, onDefinition: st.OnDefinition,

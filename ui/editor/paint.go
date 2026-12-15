@@ -973,7 +973,7 @@ func (ed *editor) paintScrollbars(p *ui.Painter, r ui.Rect, f *frame) {
 			return
 		}
 		// Carets.
-		if len(ed.sels) <= 100 {
+		if !ed.o.hideCaretMarker && len(ed.sels) <= 100 {
 			for _, s := range ed.sels {
 				mark(h.top(v.text.LineOf(s.head)), 2, 0, width, ct.Text.Alpha(0.5))
 			}

@@ -62,8 +62,11 @@ type DiffState struct {
 	ScrollPastEnd bool
 	// KeepScrollbars and NoScrollbars are those of State: the scroll
 	// bars stay with the pointer away, or are taken away with their room.
-	KeepScrollbars bool
-	NoScrollbars   bool
+	KeepScrollbars  bool
+	NoScrollbars    bool
+	// HideCaretMarker hides the horizontal tick mark of each caret on
+	// the vertical scroll bar.
+	HideCaretMarker bool
 	// Font, LineHeight, TabSize and Theme are those of State.
 	Font       ui.Font
 	LineHeight float32
@@ -577,7 +580,7 @@ func (d *DiffState) sideOptions(old bool) options {
 		wrap: d.Wrap, lineNumbers: LineNumbersOn, whitespace: WhitespaceNone, autoClose: true,
 		theme: d.Theme, bindings: d.Bindings, fitContent: d.FitContent, minDigits: digits,
 		scrollPastEnd:  d.ScrollPastEnd && !d.FitContent,
-		keepScrollbars: d.KeepScrollbars, hideScrollbars: d.NoScrollbars,
+		keepScrollbars: d.KeepScrollbars, hideScrollbars: d.NoScrollbars, hideCaretMarker: d.HideCaretMarker,
 		renderFindBar: d.RenderFindBar, renderGoToLine: d.RenderGoToLine,
 	}
 	o.scrollMargin = defaultScrollMargin
