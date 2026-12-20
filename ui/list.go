@@ -119,6 +119,10 @@ type ListState struct {
 	// across scroll-out/scroll-in (LRU), avoiding re-parsing or re-allocating
 	// row-local state on rapid scrubbing. Default is 0 (prune immediately).
 	Retain int
+	// Overscan is how many extra rows to build and measure beyond each edge
+	// of the viewport so initial and fast scrolls stay within pre-built rows
+	// and pre-warm text layouts. Default (<= 0) uses listOverscan (2).
+	Overscan int
 	// Reorder, when set, lets the user drag rows to another place in the
 	// list: the rows chosen, when the row dragged is one, else that row,
 	// which the list passes in order, and the row they go before, the
@@ -787,6 +791,13 @@ func (s *ListState) find(k any, near, n int) (int, bool) {
 	return 0, false
 }
 
+func (s *ListState) overscan() int {
+	if s.Overscan > 0 {
+		return s.Overscan
+	}
+	return listOverscan
+}
+
 // plan returns the row the place starts from and the rows to build, as far
 // as the heights known tell where the place puts them.
 func (s *ListState) plan(e *node, n int) (a, first, last int) {
@@ -821,7 +832,8 @@ func (s *ListState) plan(e *node, n int) (a, first, last int) {
 		first--
 		yy -= hs.height(first) + gap
 	}
-	return a, max(0, first-listOverscan), min(n, last+listOverscan)
+	ov := s.overscan()
+	return a, max(0, first-ov), min(n, last+ov)
 }
 
 // build builds row i in the list.
@@ -1696,11 +1708,12 @@ func (e *node) layoutList(w, h float32) {
 		}
 	}
 	glide := s.glideToEnd(e, n, lo, hi, H, padTop+padBottom+hs.top(n, gap)-gap, func(d float64) { shift(d); cover() })
-	for k := 0; k < listOverscan && hi < n-1 && ensure(hi+1); k++ {
+	ov := s.overscan()
+	for k := 0; k < ov && hi < n-1 && ensure(hi+1); k++ {
 		yHi += ht(hi) + gap
 		hi++
 	}
-	for k := 0; k < listOverscan && lo > 0 && ensure(lo-1); k++ {
+	for k := 0; k < ov && lo > 0 && ensure(lo-1); k++ {
 		lo--
 		yLo -= ht(lo) + gap
 	}

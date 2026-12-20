@@ -366,3 +366,34 @@ func TestScrollFastPathWithIdleFollowAnimAndPaintOnlyTrackScroll(t *testing.T) {
 		t.Fatalf("scroll.Y did not decrease: before=%v, after=%v", prevY, scroll.Y)
 	}
 }
+
+func TestListOverscanEnablesLargeFirstScrollFastPath(t *testing.T) {
+	builds := 0
+	s := ListState{
+		Overscan: 12,
+		Retain:   32,
+	}
+	scroll := ScrollState{PaintOnly: true}
+	tt := NewTester(func(c *Context) {
+		builds++
+		List(c.Key("overscan-list"), &s, 100).Grow(1).TrackScroll(&scroll).Rows(func(row ListRow) {
+			Box(row.Context).Height(40).Children(func() {
+				Textf(row.Context, "Row %d", row.Index)
+			})
+		})
+	}, 200, 200)
+	for range 3 {
+		tt.Frame()
+	}
+	tt.Move(100, 100)
+	before := builds
+	// First scroll down by 320px (8 rows) exceeds default listOverscan=2 (80px),
+	// but stays inside Overscan=12 (480px) so tryScrollRepaint serves it with 0 rebuilds.
+	tt.hostEvent(platform.SurfaceEvent{Kind: platform.PointerScroll, X: 100, Y: 100, DY: 320, Precise: true})
+	if builds != before {
+		t.Fatalf("first large scroll with Overscan=12 rebuilt %d times (expected 0)", builds-before)
+	}
+	if scroll.Y < 319 {
+		t.Fatalf("scroll.Y = %v, want >= 319", scroll.Y)
+	}
+}
