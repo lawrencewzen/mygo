@@ -190,6 +190,8 @@ type view struct {
 	thumb     bool
 	inView    bool // the pointer is over the editor, which shows the scroll bar
 	barHover  bool
+	pointerX  float32
+	pointerY  float32
 	thumbGrab float32
 	// barStyle is how the scroll bar looks, the theme's as of the last
 	// paint.

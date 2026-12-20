@@ -35,16 +35,22 @@ func (rt *engine) event(ev platform.SurfaceEvent) (taken bool) {
 	case platform.SurfaceFrame:
 	case platform.PointerMove, platform.PointerLeave:
 		// The frame a drawing that moves asks for builds anew, but a
-		// hover asking for one only painting (askLook) stands: what
-		// else a move changes asks for a frame built anew itself
-		// (setHover, deliver, PointerPosition, a press dragging), and the
-		// modifier keys it brings changing builds one too.
-		rt.redraw = false
+		// hover asking for one only painting (askLook) stands, and an
+		// active AnimationFrame loop (repainting) stays intact on a
+		// no-op pointer move: what else a move changes asks for a frame
+		// built anew itself (setHover, deliver, PointerPosition, a press
+		// dragging), and the modifier keys it brings changing builds one
+		// too.
+		if !rt.repainting || !rt.onlyScrollbarRepaint() || rt.pressed != nil || rt.scrollDrag.st != nil {
+			rt.redraw = false
+		}
 		if Modifiers(ev.Mods) != rt.mods {
 			rt.buildNext()
 		}
 	case platform.PointerScroll:
-		rt.redraw = false
+		// Defer clearing rt.redraw until a scroll container actually moves
+		// (askScrollFrame/requestFrame) so over-scroll notches do not turn
+		// a pending scrollbar fade frame into a full runFrame().
 		if Modifiers(ev.Mods) != rt.mods {
 			rt.buildNext()
 		}
@@ -296,7 +302,7 @@ func (rt *engine) hoverNeeds(old, chain []uint64) (build, look bool) {
 			case s.hoverBuilt || s.tip || s.flags&flagHover != 0 && !s.hoverLook || s.trec != nil:
 				// A Transition moves its colors in frames built anew.
 				return true, false
-			case s.hoverLook:
+			case s.hoverLook || s.barHoverLook:
 				look = true
 			}
 		}
@@ -2234,6 +2240,9 @@ func (rt *engine) scrollbarPress(chain []uint64, x, y float32) bool {
 	for _, id := range chain {
 		s := rt.states[id]
 		if s == nil || !s.barsShown || s.barFlags == 0 {
+			continue
+		}
+		if rt.lastPointerTouch && s.barStyle != nil && s.barStyle.ScrollOnly && s.barFlags&keepBarsVisible == 0 {
 			continue
 		}
 		lx, ly := s.local(x, y)

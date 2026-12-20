@@ -711,6 +711,19 @@ func TestRepeatedMissingMaskUsesLastingRoom(t *testing.T) {
 	s.EndFrame()
 }
 
+func TestColorAtlasJumpsTo512OnFirstAlloc(t *testing.T) {
+	s := newSystem()
+	if s.ColorAtlas.W != 1 || s.ColorAtlas.H != 1 {
+		t.Fatalf("initial ColorAtlas = %dx%d, want 1x1", s.ColorAtlas.W, s.ColorAtlas.H)
+	}
+	if _, _, ok := s.alloc(true, 12, 16); !ok {
+		t.Fatal("first ColorAtlas alloc failed")
+	}
+	if s.ColorAtlas.W < 512 || s.ColorAtlas.H < 512 {
+		t.Fatalf("first ColorAtlas alloc grew to %dx%d, want >= 512x512", s.ColorAtlas.W, s.ColorAtlas.H)
+	}
+}
+
 // A repeated miss prefers lasting storage, but cannot start a lasting
 // shelf when transient shelves occupy every row. It must still use an
 // empty slot after recovery and forget that bitmap at the next frame.

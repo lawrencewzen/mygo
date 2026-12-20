@@ -131,6 +131,7 @@ func (rt *engine) repaintParts() bool {
 	rt.partPaints++
 	rt.paths.spill.beginPaint()
 	n := len(s.Ops)
+	auxBefore := sceneData(s)
 	// The canvases the last frame drew are drawn: those the parts draw
 	// anew are this frame's.
 	clear(s.Canvases)
@@ -171,8 +172,24 @@ func (rt *engine) repaintParts() bool {
 	ops = append(ops, s.Ops[last:n]...)
 	clear(s.Ops)
 	rt.partOps, s.Ops = s.Ops[:0], ops
-	rt.compactParts(s)
+	if sceneData(s) != auxBefore {
+		rt.compactParts(s)
+	}
 	rt.finishSpills()
+	return true
+}
+
+// onlyScrollbarRepaint reports whether every repaint part waiting in rt.drawn
+// is a scroll bar, so a no-op pointer move need not cancel the repaint loop.
+func (rt *engine) onlyScrollbarRepaint() bool {
+	if len(rt.drawn) == 0 {
+		return false
+	}
+	for i := range rt.drawn {
+		if !rt.drawn[i].scrollbar {
+			return false
+		}
+	}
 	return true
 }
 

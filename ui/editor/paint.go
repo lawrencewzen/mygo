@@ -909,10 +909,21 @@ func (ed *editor) paintScrollbars(p *ui.Painter, r ui.Rect, f *frame) {
 	var alpha float32
 	if scrollOnly {
 		if vertical || horizontal {
-			overBar := ed.barFade.Visible() && ed.pointerIn && (ed.region == regionVScroll || ed.region == regionHScroll)
+			if ed.barWake {
+				ed.barWake = false
+				ed.barFade.Wake(p.Now())
+			}
+			if ed.scrollbar.active {
+				ed.barFade.Snap()
+			}
+			wasVisible := ed.barFade.Visible()
+			overBar := wasVisible && ed.pointerIn && (ed.region == regionVScroll || ed.region == regionHScroll)
 			var anim bool
 			var wait time.Duration
 			alpha, anim, wait = ed.barFade.Advance(p.Now(), ed.scrollbar.active || overBar, ed.barStyle)
+			if !wasVisible && ed.barFade.Visible() && ed.pointerIn {
+				ed.region = ed.regionAt(ed.pointer.X, ed.pointer.Y)
+			}
 			if anim {
 				p.AnimationFrame()
 			} else if wait > 0 {
@@ -923,6 +934,7 @@ func (ed *editor) paintScrollbars(p *ui.Painter, r ui.Rect, f *frame) {
 				alpha = 1
 			}
 		} else {
+			ed.barWake = false
 			ed.barFade.Reset()
 			shown = false
 		}
@@ -933,7 +945,15 @@ func (ed *editor) paintScrollbars(p *ui.Painter, r ui.Rect, f *frame) {
 		bar := ed.barIn(r, false)
 		// The track goes under the marks of changes, matches and
 		// diagnostics, and the thumb over them.
-		p.ScrollbarTrack(bar)
+		if !scrollOnly || shown {
+			trackBar := bar
+			if scrollOnly && alpha > 0 && alpha < 1 {
+				style := trackBar.Style.Resolve(p.Theme())
+				style.Track.A = uint8(float32(style.Track.A) * alpha)
+				trackBar.Style = style
+			}
+			p.ScrollbarTrack(trackBar)
+		}
 		span := float32(ed.scrollMax()) + ed.viewH
 		mark := func(y float64, h float32, x0, w float32, c ui.Color) {
 			yy := r.Y + float32(y/float64(span))*r.H

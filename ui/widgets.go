@@ -521,14 +521,14 @@ func coreProgress(c *context, value float64) *node {
 // it a size, or Grow it within its parent.
 func coreScroll(c *context) *node {
 	e := coreBox(c)
-	e.flags |= flagScrollY | flagHover
+	e.flags |= flagScrollY
 	return e
 }
 
 // ScrollHorizontal creates a row that scrolls its children horizontally.
 func coreScrollHorizontal(c *context) *node {
 	e := coreRow(c)
-	e.flags |= flagScrollX | flagHover
+	e.flags |= flagScrollX
 	return e
 }
 
@@ -537,7 +537,7 @@ func coreScrollHorizontal(c *context) *node {
 // its parent.
 func coreScrollBoth(c *context) *node {
 	e := coreBox(c)
-	e.flags |= flagScrollX | flagScrollY | flagHover
+	e.flags |= flagScrollX | flagScrollY
 	return e
 }
 
@@ -728,7 +728,7 @@ func coreSelect(c *context, selected *string, options []string) *node {
 	sel.Popup(func(panel *node) {
 		stylePanel(c, panel)
 		// Options past the room the window has scroll.
-		panel.flags |= flagScrollY | flagHover
+		panel.flags |= flagScrollY
 		for _, opt := range options {
 			item := sel.Item(opt).Padding(t.Space(1.5), t.Space(2.5)).Radius(t.Radius)
 			switch {

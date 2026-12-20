@@ -307,6 +307,7 @@ func (p *Painter) element(e *node) {
 	// Whether its look follows its hover, as this painting tells
 	// (Hovered): an element not painted keeps what its last did.
 	e.st.hoverLook = false
+	e.st.barHoverLook = false
 	if e.styleFn != nil {
 		e.styleFn(e)
 	}
@@ -1657,7 +1658,7 @@ func (p *Painter) scrollbars(e *node) {
 	if hide {
 		st.barsShown = false
 		st.barHovered = false
-		st.hoverLook = false
+		st.barHoverLook = false
 		return
 	}
 	w, h := st.contentW, st.contentH
@@ -1679,7 +1680,7 @@ func (p *Painter) scrollbars(e *node) {
 		if !g.vertical && !g.horizontal {
 			st.barsShown = false
 			st.barHovered = false
-			st.hoverLook = false
+			st.barHoverLook = false
 			st.barFade.Reset()
 			return
 		}
@@ -1690,10 +1691,13 @@ func (p *Painter) scrollbars(e *node) {
 			overH = g.horizontal && g.hTrack.Contains(lx, ly)
 		}
 		keepAlive := dragging || overV || overH
+		if dragging {
+			st.barFade.Snap()
+		}
 		alpha, anim, wait := st.barFade.Advance(e.c.now, keepAlive, style)
 		st.barsShown = dragging || alpha > 0.001
 		st.barHovered = st.barsShown && (overV || overH)
-		st.hoverLook = st.barsShown
+		st.barHoverLook = st.barsShown
 		if anim {
 			p.AnimationFrame()
 		} else if wait > 0 {
@@ -1707,10 +1711,8 @@ func (p *Painter) scrollbars(e *node) {
 			fade = 1
 		}
 	} else {
-		if !keep {
-			// The bars show on hover (hoverNeeds).
-			st.hoverLook = true
-		}
+		// The bars show on hover (hoverNeeds).
+		st.barHoverLook = !keep && (g.vertical || g.horizontal)
 		st.barsShown = keep || hovered || dragging
 		if !st.barsShown {
 			st.barHovered = false
@@ -1803,8 +1805,12 @@ func scrollBars(box Rect, inset [4]float32, w, h, x, y float32, flags uint32, st
 	width, thumb := style.TrackWidth, style.ThumbWidth
 	corner := float32(0)
 	if g.vertical && g.horizontal {
-		// The bars overlap by 3 DIPs, as the thumb's inset from the edge.
-		corner = max(width-3, 0)
+		// Leave the corner where both bars meet clear.
+		edgeInset := float32(3)
+		if style.EdgeInset > 0 {
+			edgeInset = style.EdgeInset
+		}
+		corner = max(width-edgeInset, 0)
 	}
 	top, right, bottom, left := inset[0], inset[1], inset[2], inset[3]
 	if g.vertical {

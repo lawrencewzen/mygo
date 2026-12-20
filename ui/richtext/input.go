@@ -568,6 +568,7 @@ func (v *view) editCommand(name string) bool {
 
 // press handles a press of the pointer.
 func (v *view) press(ev ui.InputEvent) bool {
+	v.pointerX, v.pointerY = ev.X, ev.Y
 	if ev.Button == 1 && !v.overScrollbar(ev.X) {
 		// A right-click outside the selection puts the caret where it
 		// is, as in a TextArea, so that the context menu acts there; the
@@ -629,6 +630,7 @@ func (v *view) press(ev ui.InputEvent) bool {
 
 // move handles the pointer moving: a drag extends the selection.
 func (v *view) move(ev ui.InputEvent) bool {
+	v.pointerX, v.pointerY = ev.X, ev.Y
 	if v.thumb {
 		v.dragThumb(ev.Y)
 		v.wakeScrollbar(ev.Time)
@@ -686,6 +688,17 @@ func (v *view) move(ev ui.InputEvent) bool {
 func (v *view) release(ev ui.InputEvent) bool {
 	if v.thumb {
 		v.thumb = false
+		v.pointerX, v.pointerY = ev.X, ev.Y
+		in := !ev.Canceled && ev.X >= 0 && ev.Y >= 0 && ev.X < v.rect.W && ev.Y < v.rect.H
+		barHover := in && v.overScrollbar(ev.X)
+		cursor := ui.CursorText
+		x, y := v.contentPoint(ev.X, ev.Y)
+		if _, box := v.taskBox(x, y); box || barHover {
+			cursor = ui.CursorDefault
+		} else if in && v.linkAt(x, y) != "" {
+			cursor = ui.CursorPointer
+		}
+		v.barHover, v.cursor = barHover, cursor
 		return true
 	}
 	if !v.dragging {

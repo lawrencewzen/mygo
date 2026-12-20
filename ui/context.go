@@ -755,10 +755,11 @@ type state struct {
 	// hoverBuilt tells that the pass building the element read its hover
 	// (Hovered): its hover changing builds the view anew. hoverLook tells
 	// that the last frame's painting did, as a button's styleFn picks its
-	// hovered background and a scroll container shows its bars: its hover
-	// changing paints the last frame's elements again, and no more
-	// (hoverNeeds).
-	hoverBuilt, hoverLook bool
+	// hovered background: its hover changing paints the last frame's
+	// elements again, and no more (hoverNeeds). barHoverLook tracks the
+	// same for scroll bars separately so scrollbars() never clobbers
+	// hoverLook set by styleFn or Draw.
+	hoverBuilt, hoverLook, barHoverLook bool
 	// ignoreInput tells that the element, or one around it, ignores the
 	// pointer and the keyboard (IgnoreInput); accessHidden, that it is
 	// out of what assistive technology reads (AccessHidden, or inert);

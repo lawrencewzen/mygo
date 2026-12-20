@@ -218,6 +218,7 @@ type editor struct {
 	link       [2]int
 	scrollbar  scrollbarDrag
 	barFade    ui.ScrollbarFade
+	barWake    bool
 	frameNow   time.Time
 	needsBuild bool
 	// stale tells that an edit found the buffer edited since the editor
@@ -663,12 +664,9 @@ func (ed *editor) scrollMax() float64 {
 }
 
 // wakeScrollbar wakes the editor's ScrollOnly scrollbar from user scroll activity.
+// It defers the Wake call to paintScrollbars so it always uses the frame's clock.
 func (ed *editor) wakeScrollbar() {
-	now := ed.frameNow
-	if now.IsZero() {
-		now = time.Now()
-	}
-	ed.barFade.Wake(now)
+	ed.barWake = true
 }
 
 // setScroll scrolls to y, keeping the place by its line.

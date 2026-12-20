@@ -797,10 +797,11 @@ func (rt *engine) runFrame() {
 	rt.routeKeys()
 	if !rt.wheelsGlided {
 		rt.glideWheels(now)
-	} else if len(rt.wheeling) > 0 {
+	} else if rt.hasRevealWheel() {
 		rt.animating = true
 	}
 	rt.wheelsGlided = false
+	rt.scrolledIDs = rt.scrolledIDs[:0]
 	if touchFrame != nil {
 		touchFrame(rt, now)
 	}
@@ -1059,15 +1060,27 @@ func (rt *engine) frameTime() time.Time {
 // nothing of the window shows, what moves waits until some of it does
 // (SurfaceShown) rather than draw frames nobody sees, as browsers pause
 // the animation frames of windows out of sight.
+func (rt *engine) hasRevealWheel() bool {
+	for _, id := range rt.wheeling {
+		if s := rt.states[id]; s != nil && s.wheel != nil && s.wheel.reveal {
+			return true
+		}
+	}
+	return false
+}
+
 func (rt *engine) next() {
 	rt.redraw, rt.repaintDue, rt.held = false, time.Time{}, false
-	moving := rt.animating || rt.repainting || !rt.repaintAt.IsZero()
+	moving := rt.animating || len(rt.wheeling) > 0 || rt.repainting || !rt.repaintAt.IsZero()
 	switch {
 	case moving && rt.host.occluded():
 		rt.held = true
 	case rt.animating:
 		rt.pace(0)
 		rt.askBuild()
+	case len(rt.wheeling) > 0:
+		rt.pace(0)
+		rt.scheduleScrollFrame()
 	case rt.repainting:
 		rt.redraw = true
 		fps := rt.repaintRate
@@ -1178,7 +1191,7 @@ func (rt *engine) surfaceFrame() {
 	rt.scrollOnly = false
 	if w, h, scale := rt.size(); (rt.redraw || rt.lookDue) && !rt.inFrame && rt.c.root != nil &&
 		rt.painted == [3]float32{w, h, scale} && rt.text.Generation() == rt.gen &&
-		len(rt.scrolledIDs) == 0 && !rt.wheelsGlided {
+		len(rt.scrolledIDs) == 0 && len(rt.wheeling) == 0 && !rt.wheelsGlided {
 		rt.repaintFrame(w, h, scale)
 		return
 	}
@@ -1258,18 +1271,23 @@ func (rt *engine) noteScrolled(id uint64) {
 	}
 }
 
-func (rt *engine) askScrollFrame() {
-	if rt.inFrame || rt.buildAsked {
-		return
-	}
+func (rt *engine) scheduleScrollFrame() {
 	rt.redraw, rt.lookDue = false, false
 	rt.repaintDue = time.Time{}
 	rt.scrollOnly = true
+	rt.paceEvery = 1
 	if rt.paceRate != 0 {
 		rt.paceRate = 0
 		rt.host.setFrameRate(0)
 	}
 	rt.host.requestFrame()
+}
+
+func (rt *engine) askScrollFrame() {
+	if rt.inFrame || rt.buildAsked {
+		return
+	}
+	rt.scheduleScrollFrame()
 }
 
 type scrollPlan struct {
@@ -1289,13 +1307,25 @@ type scrollPlan struct {
 // re-laying out the window. Phase 1 validates all lists & prospective hover
 // read-only; Phase 2 mutates only once guaranteed to succeed.
 func (rt *engine) tryScrollRepaint(w, h, scale float32) bool {
+	now := rt.frameTime()
 	if len(rt.wheeling) > 0 {
-		rt.glideWheels(rt.frameTime())
+		for _, id := range rt.wheeling {
+			if s := rt.states[id]; s != nil && s.wheel != nil {
+				if s.list == nil ||
+					s.track != nil && (s.track.X != float32(s.scrollX) || s.track.Y != float32(s.scrollY) || s.track.glide != nil) ||
+					s.list.scrolled || s.list.req.set {
+					rt.frameAt = now
+					return false
+				}
+				if now.Before(s.wheel.x.at) || now.Before(s.wheel.y.at) {
+					now = rt.now()
+				}
+			}
+		}
+		rt.glideWheels(now)
 		rt.wheelsGlided = true
 	}
-	if len(rt.scrolledIDs) == 0 {
-		return false
-	}
+	rt.frameAt = now
 	var plansBuf [4]scrollPlan
 	plans := plansBuf[:0]
 	for _, id := range rt.scrolledIDs {
@@ -1379,6 +1409,17 @@ func (rt *engine) tryScrollRepaint(w, h, scale float32) bool {
 			firstVis: firstVis, lastVis: lastVis, topMax: topMax,
 		})
 	}
+	if len(plans) == 0 {
+		rt.wheelsGlided = false
+		rt.scrolledIDs = rt.scrolledIDs[:0]
+		if rt.redraw || rt.lookDue || rt.repainting {
+			rt.repaintFrame(w, h, scale)
+		} else {
+			rt.frameAt = time.Time{}
+			rt.next()
+		}
+		return true
+	}
 	// Phase 1b: prospective hover check before any mutation.
 	hoverChain, updateHover, needBuild := rt.rehoverScrollCheck()
 	if needBuild {
@@ -1430,13 +1471,8 @@ func (rt *engine) tryScrollRepaint(w, h, scale float32) bool {
 			rt.chain = hoverChain[:0]
 		}
 	}
-	wheelAnim := rt.animating
-	rt.animating = false
 	rt.untracked = true
 	rt.repaintFrame(w, h, scale)
-	if wheelAnim && !rt.buildAsked {
-		rt.askScrollFrame()
-	}
 	return true
 }
 
@@ -1593,7 +1629,7 @@ func (rt *engine) prune() {
 		rt.exitsEnded()
 	}
 	if rt.nbuilt != len(rt.states) {
-		canSkipFullSweep := rt.pass == 0 && len(rt.prevBuilt) > 0 && sameKept(rt.kept, rt.prevKept) && (rt.prevDragSrc == 0 || (rt.drag != nil && rt.drag.src == rt.prevDragSrc))
+		canSkipFullSweep := rt.pass == 0 && len(rt.prevBuilt) > 0 && keptSubset(rt.prevKept, rt.kept) && (rt.prevDragSrc == 0 || (rt.drag != nil && rt.drag.src == rt.prevDragSrc))
 		if canSkipFullSweep {
 			for _, s := range rt.prevBuilt {
 				if s == nil || (s.seen == rt.frame && s.pass == rt.pass) {
@@ -1630,8 +1666,9 @@ func (rt *engine) prune() {
 	}
 }
 
-func sameKept(a, b map[uint64]bool) bool {
-	if len(a) != len(b) {
+// keptSubset reports whether every ID in a is also in b (a ⊆ b).
+func keptSubset(a, b map[uint64]bool) bool {
+	if len(a) > len(b) {
 		return false
 	}
 	for id := range a {
@@ -2317,7 +2354,7 @@ func (rt *engine) updateCursor() {
 // bar element id shows.
 func (rt *engine) overScrollbar(id uint64) bool {
 	s := rt.states[id]
-	if s == nil || s.barFlags == 0 {
+	if s == nil || s.barFlags == 0 || rt.lastPointerTouch {
 		return false
 	}
 	if s.barStyle != nil && s.barStyle.ScrollOnly && !s.barsShown {

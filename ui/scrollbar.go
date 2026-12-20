@@ -194,10 +194,14 @@ func (s ScrollbarStyle) Resolve(t *Theme) ScrollbarStyle {
 	if width <= 0 {
 		width = thumbWidth + 6
 	}
-	thumbWidth = min(thumbWidth, width)
+	maxThumb := width
+	if base.EdgeInset > 0 && width > base.EdgeInset {
+		maxThumb = width - base.EdgeInset
+	}
+	thumbWidth = min(thumbWidth, maxThumb)
 	hoverThumbWidth := base.HoverThumbWidth
 	if hoverThumbWidth > 0 {
-		hoverThumbWidth = min(hoverThumbWidth, width)
+		hoverThumbWidth = min(hoverThumbWidth, maxThumb)
 	}
 	radius := base.Radius
 	switch {
@@ -245,6 +249,7 @@ type ScrollbarFade struct {
 	alpha      float32
 	visible    bool
 	woken      bool
+	keptAlive  bool
 }
 
 // Wake wakes the scroll bar from scroll activity at now, reversing smoothly
@@ -272,6 +277,11 @@ func (f *ScrollbarFade) Advance(now time.Time, keepAlive bool, style ScrollbarSt
 		f.alpha, f.visible = 1, true
 		return 1, false, 0
 	}
+	if f.keptAlive && !keepAlive {
+		f.lastScroll = now
+		f.at = now
+	}
+	f.keptAlive = keepAlive
 	if f.lastScroll.IsZero() {
 		f.lastScroll = now
 	}
@@ -346,6 +356,12 @@ func (f *ScrollbarFade) Visible() bool { return f.visible }
 
 // Alpha returns the current opacity in [0, 1].
 func (f *ScrollbarFade) Alpha() float32 { return f.alpha }
+
+// Snap forces the scroll bar immediately to full opacity (e.g. while dragging)
+// so it does not spin fade-in animation frames painting identical alpha=1 frames.
+func (f *ScrollbarFade) Snap() {
+	f.alpha, f.visible, f.woken = 1, true, true
+}
 
 // Reset clears the fade state to hidden.
 func (f *ScrollbarFade) Reset() { *f = ScrollbarFade{} }
@@ -495,11 +511,15 @@ func scrollbarAlpha(c Color, opacity float32) Color {
 // thumb in the given hover/drag state.
 func scrollThumbExtra(style ScrollbarStyle, hovered, dragging bool) (extra, radius float32) {
 	radius = style.Radius
+	maxThumb := style.TrackWidth
+	if style.EdgeInset > 0 && style.TrackWidth > style.EdgeInset {
+		maxThumb = style.TrackWidth - style.EdgeInset
+	}
 	if style.HoverThumbWidth > 0 {
 		if hovered || dragging {
-			target := min(style.HoverThumbWidth, style.TrackWidth)
-			extra = target - style.ThumbWidth
-			if !style.Square && (radius == 0 || radius == style.ThumbWidth/2) {
+			target := min(style.HoverThumbWidth, maxThumb)
+			extra = max(0, target-style.ThumbWidth)
+			if extra > 0 && !style.Square && (radius == 0 || radius == style.ThumbWidth/2) {
 				radius = target / 2
 			}
 		}
@@ -507,7 +527,7 @@ func scrollThumbExtra(style ScrollbarStyle, hovered, dragging bool) (extra, radi
 	}
 	// A thumb with no room to grow changes color only while dragged, as
 	// VS Code's.
-	if dragging && style.ThumbWidth+2 <= style.TrackWidth {
+	if dragging && style.ThumbWidth+2 <= maxThumb {
 		return 2, radius + 1
 	}
 	return 0, radius

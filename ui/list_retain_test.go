@@ -2,6 +2,7 @@ package ui
 
 import (
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/internal/platform"
 )
@@ -395,5 +396,222 @@ func TestListOverscanEnablesLargeFirstScrollFastPath(t *testing.T) {
 	}
 	if scroll.Y < 319 {
 		t.Fatalf("scroll.Y = %v, want >= 319", scroll.Y)
+	}
+}
+
+func TestWheelGlideResumesTryScrollRepaintAfterBuild(t *testing.T) {
+	builds := 0
+	var s ListState
+	s.Overscan = 8
+	s.Retain = 16
+	scroll := ScrollState{PaintOnly: true}
+	tt := NewTester(func(c *Context) {
+		builds++
+		List(c.Key("wheel-list"), &s, 100).Grow(1).TrackScroll(&scroll).Rows(func(row ListRow) {
+			Box(row.Context).Height(40).Children(func() {
+				Textf(row.Context, "Row %d", row.Index)
+			})
+		})
+	}, 200, 200)
+	for range 3 {
+		tt.Frame()
+	}
+	tt.Move(100, 100)
+	// Start a mouse wheel glide (non-precise).
+	tt.rt.event(platform.SurfaceEvent{Kind: platform.PointerScroll, X: 100, Y: 100, DY: 100, Precise: false})
+	if len(tt.rt.wheeling) == 0 {
+		t.Fatal("expected wheel glide to start")
+	}
+	// Force one full runFrame() mid-glide (simulating a hoverBuilt row boundary).
+	tt.now = tt.now.Add(16 * time.Millisecond)
+	tt.rt.runFrame()
+	if tt.rt.animating {
+		t.Fatal("wheel glide latched rt.animating = true after runFrame()")
+	}
+	if !tt.rt.scrollOnly {
+		t.Fatal("expected rt.next() to schedule scrollOnly frame during wheel glide")
+	}
+	// Next glide frame must take tryScrollRepaint (0 rebuilds).
+	before := builds
+	tt.now = tt.now.Add(16 * time.Millisecond)
+	tt.rt.surfaceFrame()
+	if builds != before {
+		t.Fatalf("wheel glide stayed locked in runFrame(): rebuilt %d times after resume", builds-before)
+	}
+}
+
+func TestTryScrollRepaintStaleFrameAtDoesNotRewindOrFullPaint(t *testing.T) {
+	builds := 0
+	var s ListState
+	s.Overscan = 8
+	scroll := ScrollState{PaintOnly: true}
+	tt := NewTester(func(c *Context) {
+		builds++
+		List(c.Key("stale-list"), &s, 100).Grow(1).TrackScroll(&scroll).Rows(func(row ListRow) {
+			Box(row.Context).Height(40).Children(func() {
+				Textf(row.Context, "Row %d", row.Index)
+			})
+		})
+	}, 200, 200)
+	for range 3 {
+		tt.Frame()
+	}
+	tt.Move(100, 100)
+	staleAt := tt.now
+	tt.now = tt.now.Add(10 * time.Millisecond)
+	tt.rt.event(platform.SurfaceEvent{Kind: platform.PointerScroll, X: 100, Y: 100, DY: 100, Precise: false})
+	// Simulate Windows waitDisplay delivering a stale frameAt earlier than g.y.at.
+	tt.rt.frameAt = staleAt
+	tt.now = tt.now.Add(16 * time.Millisecond)
+	before := builds
+	tt.rt.surfaceFrame()
+	if builds != before {
+		t.Fatalf("stale frameAt caused rebuild: %d", builds-before)
+	}
+	if scroll.Y <= 0 {
+		t.Fatalf("stale frameAt rewound wheel glide: scroll.Y=%v, want > 0", scroll.Y)
+	}
+}
+
+func TestPointerMoveAndOverScrollPreserveRepaintingRedraw(t *testing.T) {
+	style := ScrollbarStyle{
+		ScrollOnly: true,
+		FadeIn:     200 * time.Millisecond,
+		Hold:       700 * time.Millisecond,
+		FadeOut:    350 * time.Millisecond,
+	}
+	tt := coreNewTester(func(c *context) {
+		coreScroll(c).Size(100, 100).ScrollbarStyle(style).Children(func() {
+			coreBox(c).Size(100, 400)
+		})
+	}, 100, 100)
+	tt.Frame()
+	// Start fade-in (rt.repainting = true, rt.redraw = true) by scrolling to the bottom.
+	tt.Scroll(50, 50, 0, 300)
+	tt.Frame()
+	if !tt.rt.repainting || !tt.rt.redraw {
+		t.Fatalf("expected active fade-in: repainting=%v redraw=%v", tt.rt.repainting, tt.rt.redraw)
+	}
+	// No-op pointer move during fade-in must preserve rt.redraw.
+	tt.rt.event(platform.SurfaceEvent{Kind: platform.PointerMove, X: 52, Y: 52})
+	if !tt.rt.redraw {
+		t.Fatal("no-op PointerMove cleared rt.redraw during repainting")
+	}
+	// Clamped over-scroll past bottom must preserve rt.redraw.
+	tt.rt.event(platform.SurfaceEvent{Kind: platform.PointerScroll, X: 52, Y: 52, DY: 100, Precise: true})
+	if !tt.rt.redraw {
+		t.Fatal("clamped over-scroll PointerScroll cleared rt.redraw")
+	}
+}
+
+func TestKeptSubsetAndRetainSetCleanup(t *testing.T) {
+	a := map[uint64]bool{1: true, 2: true}
+	b := map[uint64]bool{1: true, 2: true, 3: true}
+	if !keptSubset(a, b) {
+		t.Fatal("expected a ⊆ b")
+	}
+	if keptSubset(b, a) {
+		t.Fatal("expected b ⊄ a")
+	}
+	var ls ListState
+	ls.retainLRU = []uint64{10, 20}
+	ls.retainSet = map[uint64]struct{}{10: {}, 20: {}}
+	if ls.unretain(99) {
+		t.Fatal("unretain reported true for missing ID")
+	}
+	if !ls.unretain(10) {
+		t.Fatal("unretain reported false for present ID")
+	}
+	if _, ok := ls.retainSet[10]; ok || len(ls.retainLRU) != 1 || ls.retainLRU[0] != 20 {
+		t.Fatalf("unexpected retain state after unretain: lru=%v set=%v", ls.retainLRU, ls.retainSet)
+	}
+}
+
+func TestWheelGlideBottomClampFadesScrollOnlyScrollbar(t *testing.T) {
+	style := ScrollbarStyle{
+		ScrollOnly: true,
+		FadeIn:     100 * time.Millisecond,
+		Hold:       200 * time.Millisecond,
+		FadeOut:    150 * time.Millisecond,
+	}
+	var s ListState
+	s.Overscan = 8
+	scroll := ScrollState{PaintOnly: true}
+	var st *state
+	tt := NewTester(func(c *Context) {
+		List(c.Key("clamp-list"), &s, 10).Grow(1).TrackScroll(&scroll).ScrollbarStyle(style).Rows(func(row ListRow) {
+			Box(row.Context).Height(40)
+		})
+	}, 200, 200)
+	for range 3 {
+		tt.Frame()
+	}
+	st = s.frame.e.st
+	tt.Move(100, 100)
+	// Content is 400px in 200px viewport (maxY=200). Wheel past bottom clamp.
+	tt.rt.event(platform.SurfaceEvent{Kind: platform.PointerScroll, X: 100, Y: 100, DY: 400, Precise: false})
+	for i := 0; i < 30 && len(tt.rt.wheeling) > 0; i++ {
+		tt.now = tt.now.Add(16 * time.Millisecond)
+		tt.rt.surfaceFrame()
+	}
+	if len(tt.rt.wheeling) != 0 {
+		t.Fatal("expected wheel glide to terminate at bottom clamp")
+	}
+	if !tt.rt.repainting && tt.rt.repaintDue.IsZero() {
+		t.Fatal("ScrollOnly scrollbar fade was orphaned when wheel glide hit bottom clamp")
+	}
+	tt.Advance(800 * time.Millisecond)
+	if st.barsShown || st.barFade.Visible() {
+		t.Fatalf("ScrollOnly scrollbar stuck visible after bottom-clamped wheel glide: shown=%v vis=%v alpha=%v", st.barsShown, st.barFade.Visible(), st.barFade.Alpha())
+	}
+}
+
+func TestPointerMoveDuringNonListWheelGlideDoesNotStarveGlide(t *testing.T) {
+	var scroll ScrollState
+	tt := coreNewTester(func(c *context) {
+		coreScroll(c).Size(200, 200).TrackScroll(&scroll).Children(func() {
+			b := coreBox(c).Size(200, 600)
+			b.styleFn = func(e *node) {
+				if e.Hovered() {
+					e.Background(RGB(20, 30, 40))
+				}
+			}
+		})
+	}, 200, 200)
+	tt.Frame()
+	tt.Move(50, 50)
+	tt.rt.event(platform.SurfaceEvent{Kind: platform.PointerScroll, X: 50, Y: 50, DY: 120, Precise: false})
+	if len(tt.rt.wheeling) == 0 {
+		t.Fatal("expected non-list wheel glide to start")
+	}
+	for i := range 5 {
+		// Alternate pointer move off/on hoverLook child before each surfaceFrame.
+		x := float64(50)
+		if i%2 == 0 {
+			x = 199
+		}
+		tt.rt.event(platform.SurfaceEvent{Kind: platform.PointerMove, X: x, Y: 50})
+		tt.now = tt.now.Add(16 * time.Millisecond)
+		tt.rt.surfaceFrame()
+	}
+	if scroll.Y <= 0 {
+		t.Fatalf("non-list wheel glide starved by hoverLook PointerMove: scroll.Y=%v", scroll.Y)
+	}
+}
+
+func TestRunFrameWheelGlideDoesNotLeakScrolledIDs(t *testing.T) {
+	var scroll ScrollState
+	tt := coreNewTester(func(c *context) {
+		coreScroll(c).Size(200, 200).TrackScroll(&scroll).Children(func() {
+			coreBox(c).Size(200, 600)
+		})
+	}, 200, 200)
+	tt.Frame()
+	tt.Move(50, 50)
+	tt.rt.event(platform.SurfaceEvent{Kind: platform.PointerScroll, X: 50, Y: 50, DY: 120, Precise: false})
+	tt.now = tt.now.Add(16 * time.Millisecond)
+	tt.rt.runFrame()
+	if len(tt.rt.scrolledIDs) != 0 {
+		t.Fatalf("runFrame leaked %d stale scrolledIDs after glideWheels", len(tt.rt.scrolledIDs))
 	}
 }

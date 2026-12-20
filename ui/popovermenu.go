@@ -489,7 +489,7 @@ func (m *menuParts) panel(level int, anchor *node, fn func(panel *node)) *node {
 	panel := coreColumn(c).Key(mix(m.Trigger.id, uint64(level)+1)).Role(RoleMenu)
 	panel.widget = "Menu"
 	// Presses on it stay in it; items past the room the window has scroll.
-	panel.flags |= flagFocusable | flagClickable | flagTypeSelect | flagOwnRing | flagScrollY | flagHover
+	panel.flags |= flagFocusable | flagClickable | flagTypeSelect | flagOwnRing | flagScrollY
 	if level+1 < len(s.levels) {
 		// With a submenu open, the moves over it build the menu, which
 		// follows where the pointer heads (aiming).

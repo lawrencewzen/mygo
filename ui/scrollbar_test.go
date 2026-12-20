@@ -3,6 +3,8 @@ package ui
 import (
 	"testing"
 	"time"
+
+	"github.com/egoist/mygo/internal/platform"
 )
 
 // A style's zero fields follow the theme: the thumb's color and width,
@@ -146,7 +148,7 @@ func TestScrollbarStylePlanAResolve(t *testing.T) {
 	}
 	over := ScrollbarStyle{
 		EdgeInset:       3,
-		HoverThumbWidth: 20, // clamped to TrackWidth (12)
+		HoverThumbWidth: 20, // clamped to TrackWidth - EdgeInset (9)
 		LengthScale:     0.25,
 		MaxLength:       80,
 		MaxLengthRatio:  0.2,
@@ -154,7 +156,7 @@ func TestScrollbarStylePlanAResolve(t *testing.T) {
 		Hold:            200 * time.Millisecond,
 		FadeOut:         100 * time.Millisecond,
 	}.Resolve(&th)
-	if over.EdgeInset != 3 || over.HoverThumbWidth != 12 || over.LengthScale != 0.25 || over.MaxLength != 80 || over.MaxLengthRatio != 0.2 {
+	if over.EdgeInset != 3 || over.HoverThumbWidth != 9 || over.LengthScale != 0.25 || over.MaxLength != 80 || over.MaxLengthRatio != 0.2 {
 		t.Fatalf("override failed: %+v", over)
 	}
 	if !over.ScrollOnly || over.FadeIn != 50*time.Millisecond || over.Hold != 200*time.Millisecond || over.FadeOut != 100*time.Millisecond {
@@ -313,9 +315,13 @@ func TestScrollbarFadeLifecycle(t *testing.T) {
 	if a != 1 || anim || wait != 0 {
 		t.Fatalf("keepAlive hold = (%v, %v, %v), want (1, false, 0)", a, anim, wait)
 	}
-	// Release keepAlive and fade out completely.
-	f.Advance(t0.Add(2700*time.Millisecond), false, style)
-	a, anim, wait = f.Advance(t0.Add(3100*time.Millisecond), false, style)
+	// Release keepAlive: starts a fresh hold (700ms) + fade-out (350ms).
+	a, anim, wait = f.Advance(t0.Add(2700*time.Millisecond), false, style)
+	if a != 1 || anim || wait != style.Hold {
+		t.Fatalf("release keepAlive = (%v, %v, %v), want (1, false, %v)", a, anim, wait, style.Hold)
+	}
+	f.Advance(t0.Add(3400*time.Millisecond), false, style)
+	a, anim, wait = f.Advance(t0.Add(3800*time.Millisecond), false, style)
 	if a != 0 || anim || wait != 0 || f.Visible() {
 		t.Fatalf("after full fade-out = (%v, %v, %v, vis=%v)", a, anim, wait, f.Visible())
 	}
@@ -436,5 +442,193 @@ func TestScrollOnlyFadeUsesRepaintParts(t *testing.T) {
 	}
 	if tt.rt.partPaints <= partsBefore {
 		t.Fatalf("expected repaintParts during fade-in: before=%d after=%d", partsBefore, tt.rt.partPaints)
+	}
+}
+
+func TestScrollOnlyContainerHoverNoBuildAndPreservesStyleHover(t *testing.T) {
+	style := ScrollbarStyle{
+		ScrollOnly: true,
+		FadeIn:     120 * time.Millisecond,
+		Hold:       700 * time.Millisecond,
+		FadeOut:    350 * time.Millisecond,
+	}
+	builds := 0
+	var hiddenSt, styleHoverSt *state
+	tt := coreNewTester(func(c *context) {
+		builds++
+		coreColumn(c).Children(func() {
+			hidden := coreScroll(c).Size(100, 100).ScrollbarStyle(style).Children(func() {
+				coreBox(c).Size(100, 400)
+			})
+			hiddenSt = hidden.st
+			styled := coreScroll(c).Size(100, 100).ScrollbarStyle(style)
+			styled.styleFn = func(e *node) {
+				if e.Hovered() {
+					e.Background(RGB(10, 20, 30))
+				}
+			}
+			styled.Children(func() {
+				coreBox(c).Size(100, 400)
+			})
+			styleHoverSt = styled.st
+		})
+	}, 200, 200)
+	tt.Frame()
+	if hiddenSt.barHoverLook {
+		t.Fatal("hidden ScrollOnly container set barHoverLook=true")
+	}
+	if !styleHoverSt.hoverLook {
+		t.Fatal("scrollbars() clobbered hoverLook set by styleFn")
+	}
+	if build, look := tt.rt.hoverNeeds(nil, []uint64{hiddenSt.id}); build || look {
+		t.Fatalf("hovering hidden ScrollOnly container: build=%v look=%v, want (false, false)", build, look)
+	}
+	before := builds
+	tt.h.requested.Store(false)
+	tt.rt.event(platform.SurfaceEvent{Kind: platform.PointerMove, X: 50, Y: 50})
+	tt.rt.event(platform.SurfaceEvent{Kind: platform.PointerMove, X: 150, Y: 150})
+	if tt.h.requested.Load() || builds != before {
+		t.Fatalf("hovering hidden ScrollOnly container requested=%v rebuilds=%d", tt.h.requested.Load(), builds-before)
+	}
+	// Non-overflowing ScrollOnly container also needs neither build nor look.
+	var noOverflowSt *state
+	tt2 := coreNewTester(func(c *context) {
+		e := coreScroll(c).Size(100, 100).ScrollbarStyle(style).Children(func() {
+			coreBox(c).Size(100, 50)
+		})
+		noOverflowSt = e.st
+	}, 100, 100)
+	tt2.Frame()
+	if build, look := tt2.rt.hoverNeeds(nil, []uint64{noOverflowSt.id}); build || look {
+		t.Fatalf("hovering non-overflowing ScrollOnly container: build=%v look=%v, want (false, false)", build, look)
+	}
+}
+
+func TestScrollOnlyTouchDoesNotInterceptPressOrReportOver(t *testing.T) {
+	style := ScrollbarStyle{
+		TrackWidth: 16,
+		ThumbWidth: 6,
+		ScrollOnly: true,
+		FadeIn:     100 * time.Millisecond,
+		Hold:       500 * time.Millisecond,
+		FadeOut:    200 * time.Millisecond,
+	}
+	var st *state
+	clicked := 0
+	tt := coreNewTester(func(c *context) {
+		e := coreScroll(c).Size(100, 100).ScrollbarStyle(style).Children(func() {
+			b := coreBox(c).Size(100, 400)
+			if b.Clicked() {
+				clicked++
+			}
+		})
+		st = e.st
+	}, 100, 100)
+	tt.Frame()
+	tt.Scroll(50, 50, 0, 40)
+	tt.Frame()
+	tt.Advance(150 * time.Millisecond)
+	if !st.barsShown {
+		t.Fatal("expected ScrollOnly bar to be shown")
+	}
+	tt.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: 94, Y: 50, Touch: true})
+	if tt.rt.overScrollbar(st.id) {
+		t.Fatal("overScrollbar returned true for touch pointer")
+	}
+	tt.send(platform.SurfaceEvent{Kind: platform.PointerDown, X: 94, Y: 50, Clicks: 1, Touch: true})
+	tt.send(platform.SurfaceEvent{Kind: platform.PointerUp, X: 94, Y: 50, Clicks: 1, Touch: true})
+	tt.Frame()
+	if tt.rt.scrollDrag.st != nil {
+		t.Fatal("touch press started ScrollOnly scrollbar drag")
+	}
+	if clicked != 1 {
+		t.Fatalf("touch tap under ScrollOnly bar got clicked=%d, want 1", clicked)
+	}
+}
+
+func TestScrollbarFadeKeepAliveReleaseStartsFreshHold(t *testing.T) {
+	style := ScrollbarStyle{
+		ScrollOnly: true,
+		FadeIn:     100 * time.Millisecond,
+		Hold:       700 * time.Millisecond,
+		FadeOut:    350 * time.Millisecond,
+	}.Resolve(nil)
+	var f ScrollbarFade
+	now := time.Unix(3000, 0)
+	f.Wake(now)
+	f.Advance(now, true, style)
+	now = now.Add(150 * time.Millisecond)
+	alpha, anim, _ := f.Advance(now, true, style)
+	if alpha != 1 || anim {
+		t.Fatalf("keepAlive full alpha: got (%v, %v), want (1, false)", alpha, anim)
+	}
+	// Rest past Hold+FadeOut while keepAlive=true.
+	now = now.Add(2 * time.Second)
+	// Moving off must start a fresh hold, NOT snap straight to 0.
+	alpha, anim, wait := f.Advance(now, false, style)
+	if alpha != 1 || anim || wait != style.Hold {
+		t.Fatalf("release after long keepAlive: got (alpha=%v, anim=%v, wait=%v), want (1, false, %v)", alpha, anim, wait, style.Hold)
+	}
+	// Advance past Hold into FadeOut: should still be partially visible.
+	now = now.Add(style.Hold + style.FadeOut/2)
+	alpha, anim, _ = f.Advance(now, false, style)
+	if alpha <= 0.1 || alpha >= 0.9 || !anim {
+		t.Fatalf("mid fade-out after release: got (alpha=%v, anim=%v), want mid alpha animating", alpha, anim)
+	}
+	// Finish fade-out.
+	now = now.Add(style.FadeOut)
+	alpha, anim, _ = f.Advance(now, false, style)
+	if alpha != 0 || anim || f.Visible() {
+		t.Fatalf("end fade-out: got (alpha=%v, anim=%v, vis=%v)", alpha, anim, f.Visible())
+	}
+}
+
+func TestScrollbarFadeSnapStopsFadeInLoop(t *testing.T) {
+	style := ScrollbarStyle{
+		ScrollOnly: true,
+		FadeIn:     120 * time.Millisecond,
+		Hold:       700 * time.Millisecond,
+		FadeOut:    350 * time.Millisecond,
+	}.Resolve(nil)
+	var f ScrollbarFade
+	now := time.Unix(4000, 0)
+	f.Wake(now)
+	f.Advance(now, false, style)
+	// Drag grabbed mid-fade-in: Snap + Advance returns (1, false, 0) immediately.
+	f.Snap()
+	alpha, anim, wait := f.Advance(now.Add(16*time.Millisecond), true, style)
+	if alpha != 1 || anim || wait != 0 {
+		t.Fatalf("after Snap during drag: got (%v, %v, %v), want (1, false, 0)", alpha, anim, wait)
+	}
+}
+
+func TestScrollbarEdgeInsetClampingAndCorner(t *testing.T) {
+	style := ScrollbarStyle{
+		TrackWidth:      10,
+		ThumbWidth:      9,
+		HoverThumbWidth: 10,
+		EdgeInset:       3,
+	}.Resolve(nil)
+	if style.ThumbWidth > 7 {
+		t.Fatalf("ThumbWidth=%v exceeds TrackWidth-EdgeInset (7)", style.ThumbWidth)
+	}
+	if style.HoverThumbWidth > 7 {
+		t.Fatalf("HoverThumbWidth=%v exceeds TrackWidth-EdgeInset (7)", style.HoverThumbWidth)
+	}
+	// Larger ThumbWidth than HoverThumbWidth must not shrink thumb on hover.
+	shrunk := ScrollbarStyle{
+		TrackWidth:      12,
+		ThumbWidth:      8,
+		HoverThumbWidth: 5,
+		EdgeInset:       2,
+	}
+	if extra, _ := scrollThumbExtra(shrunk, true, false); extra < 0 {
+		t.Fatalf("scrollThumbExtra returned negative extra=%v", extra)
+	}
+	// Both bars with EdgeInset=2: track leaves TrackWidth-EdgeInset corner gap.
+	g := scrollBars(Rect{0, 0, 200, 200}, [4]float32{}, 500, 500, 0, 0, flagScrollX|flagScrollY, style, false)
+	wantTrack := float32(200 - (10 - 3))
+	if g.vTrack.H != wantTrack || g.hTrack.W != wantTrack {
+		t.Fatalf("corner gap with EdgeInset=3: vTrack.H=%v hTrack.W=%v, want %v", g.vTrack.H, g.hTrack.W, wantTrack)
 	}
 }

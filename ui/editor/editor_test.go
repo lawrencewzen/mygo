@@ -413,6 +413,54 @@ func TestCodeEditorScrollOnly(t *testing.T) {
 	}
 }
 
+func TestCodeEditorScrollOnlyDragReleaseAndPageKeys(t *testing.T) {
+	lines := make([]string, 200)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("line %d", i)
+	}
+	st := &State{Buffer: NewBuffer(strings.Join(lines, "\n"))}
+	st.Scrollbar = ui.ScrollbarStyle{
+		TrackWidth: 14,
+		ThumbWidth: 6,
+		Track:      ui.RGBA(255, 0, 0, 0.5),
+		ScrollOnly: true,
+		FadeIn:     100 * time.Millisecond,
+		Hold:       200 * time.Millisecond,
+		FadeOut:    150 * time.Millisecond,
+	}
+	tt := ui.NewTester(func(c *ui.Context) { View(c, st).Fill() }, 600, 400)
+	tt.SetScale(1)
+	ed := &st.ed
+	tt.Frame()
+	// Hidden vertical track must not paint while ScrollOnly bar is hidden.
+	imgHidden := tt.Image()
+	if c := imgHidden.RGBAAt(598, 200); c.R > 200 && c.G < 80 {
+		t.Fatalf("hidden ScrollOnly vertical track painted: %v", c)
+	}
+	// PageDown wakes ScrollOnly scrollbar.
+	tt.Press(300, 200)
+	tt.Release(300, 200)
+	tt.Frame()
+	tt.Key(0, ui.KeyPageDown)
+	tt.Frame()
+	tt.Advance(150 * time.Millisecond)
+	if !ed.barFade.Visible() || ed.barFade.Alpha() < 0.99 {
+		t.Fatalf("PageDown did not wake ScrollOnly bar: vis=%v alpha=%v", ed.barFade.Visible(), ed.barFade.Alpha())
+	}
+	// Grab thumb, drag out onto text, and release: bar must NOT stay stuck visible.
+	tt.Press(594, 50)
+	tt.Move(300, 120)
+	tt.Release(300, 120)
+	tt.Frame()
+	if ed.region == regionVScroll {
+		t.Fatalf("after releasing thumb drag over text, ed.region stayed %v", ed.region)
+	}
+	tt.Advance(600 * time.Millisecond)
+	if ed.barFade.Visible() {
+		t.Fatalf("ScrollOnly bar stuck visible after releasing drag outside track: alpha=%v", ed.barFade.Alpha())
+	}
+}
+
 // TestCodeEditorAutoscroll checks that a selection dragged past the
 // text's right or left edge scrolls the editor that way.
 func TestCodeEditorAutoscroll(t *testing.T) {

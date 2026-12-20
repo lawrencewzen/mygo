@@ -138,7 +138,9 @@ func (rt *engine) glideWheels(now time.Time) {
 			}
 			continue
 		}
-		rt.animating = true
+		if g.reveal {
+			rt.animating = true
+		}
 		kept = append(kept, id)
 	}
 	rt.wheeling = kept

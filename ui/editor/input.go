@@ -77,8 +77,18 @@ func (ed *editor) dispatch(ev ui.InputEvent) bool {
 		return ed.pointerMove(ev)
 	case ui.InputPointerUp:
 		if ed.gesture.active || ed.scrollbar.active {
+			wasScrollbar := ed.scrollbar.active
 			ed.gesture.active = false
 			ed.scrollbar.active = false
+			if wasScrollbar {
+				ed.pointer = ui.Point{X: ev.X, Y: ev.Y}
+				ed.pointerIn = !ev.Canceled && ev.X >= 0 && ev.Y >= 0 && ev.X < ed.r.W && ev.Y < ed.viewH
+				if ed.pointerIn {
+					ed.region = ed.regionAt(ev.X, ev.Y)
+				} else {
+					ed.region = regionText
+				}
+			}
 			ed.endGroup()
 			return true
 		}

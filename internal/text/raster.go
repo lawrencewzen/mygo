@@ -477,6 +477,8 @@ func (s *System) TextParams() scene.TextParams {
 }
 
 // alloc finds lasting room in an atlas, or records that it is full.
+const minColorAtlasSize = 512
+
 func (s *System) alloc(color bool, w, h int) (int, int, bool) {
 	a := s.MaskAtlas
 	if color {
@@ -484,9 +486,14 @@ func (s *System) alloc(color bool, w, h int) (int, int, bool) {
 	}
 	// The first bitmap can size an empty atlas without invalidating any
 	// glyphs already painted. In particular, the color atlas starts with
-	// one transparent texel and needs no repaint to show its first emoji.
+	// one transparent texel and jumps straight to minColorAtlasSize on
+	// first use to avoid cascading MakeRoom stalls during cold scrolling.
 	if a.Version() == 0 {
-		for (w+1 > a.W || h+1 > a.H) && a.Grow() {
+		minW, minH := w+1, h+1
+		if color {
+			minW, minH = max(minW, minColorAtlasSize), max(minH, minColorAtlasSize)
+		}
+		for (minW > a.W || minH > a.H) && a.Grow() {
 		}
 	}
 	if x, y, ok := a.Alloc(w, h); ok {

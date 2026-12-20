@@ -218,6 +218,7 @@ type view struct {
 	// paint.
 	barStyle ui.ScrollbarStyle
 	barFade  ui.ScrollbarFade
+	barWake  bool
 	frameNow time.Time
 	barGrab  float32
 	// hover is the link Command is held over, which a click opens and
@@ -794,7 +795,7 @@ func (v *view) scrollBack(a Action) bool {
 		t.term.ScrollToBottom()
 	}
 	if t.term.Scrollbar().Offset != before {
-		v.wakeScrollbar(v.frameNow)
+		v.barWake = true
 	}
 	v.services.Invalidate()
 	return true
@@ -1282,6 +1283,26 @@ func (v *view) wakeScrollbar(now time.Time) {
 	v.barFade.Wake(now)
 }
 
+// overScrollbarStrip reports whether (x, y) falls on the scrollbar strip
+// using the painted snapshot v.scrollbar (safe without holding t.mu).
+func (v *view) overScrollbarStrip(x, y float32) bool {
+	if v.barHeld {
+		return true
+	}
+	if v.barStyle.ScrollOnly && !v.barFade.Visible() {
+		return false
+	}
+	width := v.barStyle.TrackWidth
+	if width <= 0 {
+		width = scrollbarStrip
+	}
+	w, h := v.size[0], v.size[1]
+	if x < w-width || x >= w || y < 0 || y >= h {
+		return false
+	}
+	return v.scrollbar.Total > v.scrollbar.Len
+}
+
 // overScrollbar reports whether the scroll bar takes the pointer at (x, y):
 // over its strip while there is a scrollback, which shows the bar, or
 // while it is dragged; t.mu is held.
@@ -1320,6 +1341,10 @@ func (v *view) scrollbarEvent(ev ui.InputEvent) bool {
 	switch {
 	case v.barHeld && ev.Kind == ui.InputPointerUp && ev.Button == 0:
 		v.barHeld = false
+		if over := v.overScrollbar(ev.X, ev.Y); over != v.overBar {
+			v.overBar = over
+			v.barHover = over
+		}
 		v.services.Invalidate()
 	case v.barHeld:
 		v.dragScrollbar(ev.Y)
@@ -1353,7 +1378,7 @@ func (v *view) dragScrollbar(y float32) {
 	to := int(math.Round(float64(b.OffsetAt(y - v.barGrab))))
 	if d := to - int(sb.Offset); d != 0 {
 		term.ScrollBy(d)
-		v.wakeScrollbar(v.frameNow)
+		v.barWake = true
 		v.services.Invalidate()
 	}
 }
@@ -1439,7 +1464,11 @@ func (v *view) autoscroll() {
 		v.ticking = false
 		return
 	}
+	before := t.term.Scrollbar().Offset
 	t.term.ScrollBy(dir)
+	if t.term.Scrollbar().Offset != before {
+		v.barWake = true
+	}
 	col, row := v.cellAt(v.pointer[0], v.pointer[1])
 	if v.extending {
 		if ref, ok := t.term.CellAt(col, row); ok {

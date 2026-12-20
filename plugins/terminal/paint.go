@@ -1013,11 +1013,25 @@ func (v *view) drawPreedit(p *ui.Painter, ox, oy, cw, ch, base float32) {
 func (v *view) drawScrollbar(p *ui.Painter, r ui.Rect) {
 	if v.barStyle.ScrollOnly {
 		if v.scrollbar.Total <= v.scrollbar.Len {
+			v.barWake = false
+			v.barHover = false
 			v.barFade.Reset()
 			return
 		}
-		keepAlive := v.barHeld || (v.barFade.Visible() && v.barHover)
+		if v.barWake {
+			v.barWake = false
+			v.barFade.Wake(p.Now())
+		}
+		if v.barHeld {
+			v.barFade.Snap()
+		}
+		wasVisible := v.barFade.Visible()
+		keepAlive := v.barHeld || (wasVisible && v.barHover)
 		alpha, anim, wait := v.barFade.Advance(p.Now(), keepAlive, v.barStyle)
+		if !wasVisible && v.barFade.Visible() && v.inView && v.overScrollbarStrip(v.pointer[0], v.pointer[1]) {
+			v.barHover = true
+			v.pointerAt = ui.CursorDefault
+		}
 		if anim {
 			p.AnimationFrame()
 		} else if wait > 0 {

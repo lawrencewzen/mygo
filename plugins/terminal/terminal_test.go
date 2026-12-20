@@ -398,6 +398,54 @@ func TestScrollbarScrollOnly(t *testing.T) {
 	}
 }
 
+func TestTerminalScrollOnlyKeyboardWakeAfterIdle(t *testing.T) {
+	loadLib(t)
+	term, err := New(Options{Conn: newPipe()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { term.Close() })
+	tt := ui.NewTester(func(c *ui.Context) {
+		th := *c.Theme()
+		th.ScrollbarStyle = ui.ScrollbarStyle{
+			ScrollOnly: true,
+			FadeIn:     100 * time.Millisecond,
+			Hold:       200 * time.Millisecond,
+			FadeOut:    150 * time.Millisecond,
+		}
+		c.SetTheme(&th)
+		View(c, term).Fill().AutoFocus()
+	}, 400, 200)
+	tt.SetScale(1)
+	var b strings.Builder
+	for i := range 100 {
+		b.WriteString("line " + itoa(i) + "\r\n")
+	}
+	term.Feed([]byte(b.String()))
+	tt.Frame()
+	// Idle longer than Hold+FadeOut so v.frameNow is stale.
+	tt.Advance(2 * time.Second)
+	if !term.v.scrollBack(ActionScrollPageUp) {
+		t.Fatal("scrollBack(ActionScrollPageUp) returned false")
+	}
+	tt.Frame()
+	if !term.v.barFade.Visible() {
+		t.Fatalf("ScrollOnly bar failed to wake on keyboard scrollBack after idle: alpha=%v", term.v.barFade.Alpha())
+	}
+	tt.Advance(150 * time.Millisecond)
+	if !term.v.barFade.Visible() || term.v.barFade.Alpha() < 0.99 {
+		t.Fatalf("after keyboard scroll wake: vis=%v alpha=%v", term.v.barFade.Visible(), term.v.barFade.Alpha())
+	}
+	// Drag release outside track must clear barHover.
+	tt.Press(395, 100)
+	tt.Move(200, 100)
+	tt.Release(200, 100)
+	tt.Frame()
+	if term.v.barHover {
+		t.Fatal("v.barHover stuck true after releasing thumb drag outside track")
+	}
+}
+
 // A match that wraps from a row above the viewport shows on the rows of it
 // that the viewport shows.
 func TestSearchWrappedMatch(t *testing.T) {

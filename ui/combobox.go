@@ -293,7 +293,7 @@ func styleOptions(c *context, p *comboboxParts, options []string) *node {
 	return p.Popup(func(panel *node) {
 		stylePanel(c, panel)
 		panel.MaxHeight(t.Space(70))
-		panel.flags |= flagScrollY | flagHover
+		panel.flags |= flagScrollY
 		for _, opt := range options {
 			item := p.Item(opt).Padding(t.Space(1.5), t.Space(2.5)).Radius(t.Radius)
 			if item.Highlighted() {

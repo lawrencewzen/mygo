@@ -1057,6 +1057,46 @@ func TestScrollbarScrollOnly(t *testing.T) {
 	}
 }
 
+func TestRichTextScrollOnlyDragReleaseClearsHover(t *testing.T) {
+	var b strings.Builder
+	for i := range 100 {
+		fmt.Fprintf(&b, "paragraph %d\n", i)
+	}
+	doc := NewDocument(NewText(b.String()))
+	var v *view
+	tt := ui.NewTester(func(c *ui.Context) {
+		th := *c.Theme()
+		th.ScrollbarStyle = ui.ScrollbarStyle{
+			ScrollOnly: true,
+			FadeIn:     100 * time.Millisecond,
+			Hold:       200 * time.Millisecond,
+			FadeOut:    150 * time.Millisecond,
+		}
+		c.SetTheme(&th)
+		Editor(c, doc).Fill()
+		v = doc.shownIn.Value()
+	}, 500, 400)
+	tt.SetScale(1)
+	tt.Scroll(250, 200, 0, -80)
+	tt.Frame()
+	tt.Advance(150 * time.Millisecond)
+	if !v.barFade.Visible() {
+		t.Fatal("expected ScrollOnly bar visible after scroll")
+	}
+	// Press on visible bar, drag into text, release.
+	tt.Press(495, 200)
+	tt.Move(250, 150)
+	tt.Release(250, 150)
+	tt.Frame()
+	if v.barHover {
+		t.Fatal("v.barHover stuck true after releasing thumb drag outside track")
+	}
+	tt.Advance(600 * time.Millisecond)
+	if v.barFade.Visible() {
+		t.Fatalf("ScrollOnly bar stuck visible after releasing drag outside track: alpha=%v", v.barFade.Alpha())
+	}
+}
+
 func TestAttachmentLinkBounds(t *testing.T) {
 	for _, readOnly := range []bool{false, true} {
 		t.Run(map[bool]string{false: "editable", true: "read-only"}[readOnly], func(t *testing.T) {

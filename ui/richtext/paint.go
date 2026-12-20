@@ -95,8 +95,16 @@ func (v *view) paint(p *ui.Painter, r ui.Rect) {
 		v.barStyle = ui.ScrollbarStyle{}.Resolve(p.Theme())
 		if v.barStyle.ScrollOnly {
 			if v.hs.top(len(v.paras)) > float64(v.viewH) {
-				keepAlive := v.thumb || (v.barFade.Visible() && v.inView && v.barHover)
+				if v.thumb {
+					v.barFade.Snap()
+				}
+				wasVisible := v.barFade.Visible()
+				keepAlive := v.thumb || (wasVisible && v.inView && v.barHover)
 				alpha, anim, wait := v.barFade.Advance(p.Now(), keepAlive, v.barStyle)
+				if !wasVisible && v.barFade.Visible() && v.inView && v.overScrollbar(v.pointerX) {
+					v.barHover = true
+					v.cursor = ui.CursorDefault
+				}
 				if anim {
 					p.AnimationFrame()
 				} else if wait > 0 {
@@ -112,6 +120,17 @@ func (v *view) paint(p *ui.Painter, r ui.Rect) {
 				}
 			} else {
 				v.barFade.Reset()
+				if v.barHover {
+					v.barHover = false
+					x, y := v.contentPoint(v.pointerX, v.pointerY)
+					if _, box := v.taskBox(x, y); box {
+						v.cursor = ui.CursorDefault
+					} else if v.linkAt(x, y) != "" {
+						v.cursor = ui.CursorPointer
+					} else {
+						v.cursor = ui.CursorText
+					}
+				}
 			}
 		} else if v.inView || v.thumb {
 			bar := v.bar()

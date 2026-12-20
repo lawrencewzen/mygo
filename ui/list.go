@@ -320,7 +320,9 @@ type ListState struct {
 	hitStart, hitEnd int
 	hasBlocker       bool
 	// retainLRU holds up to Retain off-screen row element IDs, oldest first.
+	// retainSet mirrors retainLRU for O(1) membership checks.
 	retainLRU []uint64
+	retainSet map[uint64]struct{}
 	// rows are the last frame's rows by their elements' IDs, to find the
 	// row holding the focus.
 	rows  map[uint64]listRowID
@@ -1943,9 +1945,12 @@ func (s *ListState) remember(e *node, first, last int, atEnd bool, scroll float6
 		s.rows = map[uint64]listRowID{}
 	}
 	clear(s.rows)
+	rt := e.c.rt
 	for _, r := range f.rows {
 		s.rows[r.e.id] = listRowID{r.i, r.key}
-		s.unretain(r.e.id)
+		if s.unretain(r.e.id) {
+			delete(rt.kept, r.e.id)
+		}
 	}
 }
 
@@ -1955,6 +1960,7 @@ func (s *ListState) retainRows(rt *engine, f *listFrame) {
 	if s.Retain <= 0 || f.n == 0 {
 		if len(s.retainLRU) > 0 {
 			s.retainLRU = s.retainLRU[:0]
+			clear(s.retainSet)
 		}
 		return
 	}
@@ -1963,6 +1969,8 @@ func (s *ListState) retainRows(rt *engine, f *listFrame) {
 	for _, id := range s.retainLRU {
 		if rt.states[id] != nil {
 			kept = append(kept, id)
+		} else {
+			delete(s.retainSet, id)
 		}
 	}
 	s.retainLRU = kept
@@ -1986,11 +1994,18 @@ func (s *ListState) retainRows(rt *engine, f *listFrame) {
 	if len(evicted) > 1 {
 		slices.SortFunc(evicted, func(a, b evictedRow) int { return a.row - b.row })
 	}
+	if len(evicted) > 0 && s.retainSet == nil {
+		s.retainSet = map[uint64]struct{}{}
+	}
 	for _, ev := range evicted {
 		s.retainLRU = append(s.retainLRU, ev.id)
+		s.retainSet[ev.id] = struct{}{}
 	}
 	if len(s.retainLRU) > s.Retain {
 		extra := len(s.retainLRU) - s.Retain
+		for _, id := range s.retainLRU[:extra] {
+			delete(s.retainSet, id)
+		}
 		copy(s.retainLRU, s.retainLRU[extra:])
 		s.retainLRU = s.retainLRU[:s.Retain]
 	}
@@ -2004,13 +2019,18 @@ func (s *ListState) retainRows(rt *engine, f *listFrame) {
 	}
 }
 
-func (s *ListState) unretain(id uint64) {
+func (s *ListState) unretain(id uint64) bool {
+	if _, ok := s.retainSet[id]; !ok {
+		return false
+	}
+	delete(s.retainSet, id)
 	for i, kept := range s.retainLRU {
 		if kept == id {
 			s.retainLRU = append(s.retainLRU[:i], s.retainLRU[i+1:]...)
-			return
+			return true
 		}
 	}
+	return false
 }
 
 // reachEnd queues the list's EndReached for the end of the frame when

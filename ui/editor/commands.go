@@ -68,7 +68,11 @@ func (ed *editor) run(cmd Command) bool {
 			s.goal = goal
 		}
 		if rows != 1 && rows != -1 {
+			before := ed.scrollY
 			ed.scrollBy(float64(rows) * float64(ed.view.lineHeight))
+			if ed.scrollY != before {
+				ed.wakeScrollbar()
+			}
 		}
 		ed.setSels(sels, revealFit)
 		ed.endGroup()
