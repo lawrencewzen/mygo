@@ -24,6 +24,7 @@ type paintPart struct {
 	e          *node
 	after      bool
 	input      bool
+	scrollbar  bool
 	box        Rect
 	start, end int
 	painter    Painter
@@ -37,22 +38,32 @@ type paintPart struct {
 // draw calls e's Draw callback (DrawOver's when after) with box, noting
 // what it painted when it asks to be painted again (paintPart).
 func (p *Painter) draw(e *node, box Rect, after bool) {
-	p.drawPart(e, box, after, false)
+	p.drawPart(e, box, after, false, false)
 }
 
 // drawInput paints e's input element, noting what it painted when its caret
 // asks to be painted again (paintPart).
 func (p *Painter) drawInput(e *node) {
-	p.drawPart(e, Rect{}, false, true)
+	p.drawPart(e, Rect{}, false, true, false)
 }
 
-func (p *Painter) drawPart(e *node, box Rect, after, input bool) {
+// drawScrollbars paints e's scroll bars, noting what they painted when a
+// ScrollOnly bar animates or schedules a hold timer so repaintParts can
+// update only the scroll bar without repainting the whole window.
+func (p *Painter) drawScrollbars(e *node) {
+	p.drawPart(e, Rect{}, false, false, true)
+}
+
+func (p *Painter) drawPart(e *node, box Rect, after, input, scrollbar bool) {
 	call := func() {
-		if input {
+		switch {
+		case scrollbar:
+			p.scrollbars(e)
+		case input:
 			e.paintInput(p)
-		} else if after {
+		case after:
 			e.paintAfterFn(p, box)
-		} else {
+		default:
 			e.paintFn(p, box)
 		}
 	}
@@ -75,7 +86,7 @@ func (p *Painter) drawPart(e *node, box Rect, after, input bool) {
 	if p.asked {
 		rt.partTransient += rt.text.TransientUses() - uses
 		sp.inParts += sp.opened - opened
-		rt.drawn = append(rt.drawn, paintPart{e: e, after: after, input: input, box: box, start: start, end: len(p.s.Ops), painter: state,
+		rt.drawn = append(rt.drawn, paintPart{e: e, after: after, input: input, scrollbar: scrollbar, box: box, start: start, end: len(p.s.Ops), painter: state,
 			under: append([]opaqueBox(nil), state.under...), holes: append([]Rect(nil), state.holes...)})
 	}
 }
@@ -135,7 +146,9 @@ func (rt *engine) repaintParts() bool {
 		pt.from = len(s.Ops)
 		p.drawing, p.asked = true, false
 		rt.paths.spill.run++
-		if pt.input {
+		if pt.scrollbar {
+			p.scrollbars(pt.e)
+		} else if pt.input {
 			pt.e.paintInput(p)
 		} else if pt.after {
 			pt.e.paintAfterFn(p, pt.box)

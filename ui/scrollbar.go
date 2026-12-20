@@ -248,12 +248,15 @@ type ScrollbarFade struct {
 }
 
 // Wake wakes the scroll bar from scroll activity at now, reversing smoothly
-// from its current alpha if it was fading out.
+// from its current alpha if it was fading out without resetting the
+// frame-delta anchor while already fading in.
 func (f *ScrollbarFade) Wake(now time.Time) {
+	if !f.woken || f.at.IsZero() {
+		f.at = now
+	}
 	f.woken = true
 	if !now.IsZero() {
 		f.lastScroll = now
-		f.at = now
 	}
 }
 

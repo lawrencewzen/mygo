@@ -383,3 +383,58 @@ func TestScrollOnlyContainer(t *testing.T) {
 		t.Fatalf("ScrollOnly bar did not fade out: shown=%v visible=%v alpha=%v", st.barsShown, st.barFade.Visible(), st.barFade.Alpha())
 	}
 }
+
+func TestScrollbarFadeContinuousWakeReachesOpaque(t *testing.T) {
+	style := ScrollbarStyle{
+		ScrollOnly: true,
+		FadeIn:     120 * time.Millisecond,
+		Hold:       700 * time.Millisecond,
+		FadeOut:    350 * time.Millisecond,
+	}.Resolve(nil)
+	var f ScrollbarFade
+	now := time.Unix(2000, 0)
+	var lastAlpha float32
+	var lastAnim bool
+	for step := 0; step < 12; step++ {
+		f.Wake(now)
+		lastAlpha, lastAnim, _ = f.Advance(now, false, style)
+		now = now.Add(16 * time.Millisecond)
+	}
+	if lastAlpha < 0.999 || lastAnim {
+		t.Fatalf("continuous Wake stuck fade-in: alpha=%v anim=%v, want (1, false)", lastAlpha, lastAnim)
+	}
+}
+
+func TestScrollOnlyFadeUsesRepaintParts(t *testing.T) {
+	style := ScrollbarStyle{
+		TrackWidth:      10,
+		ThumbWidth:      3,
+		HoverThumbWidth: 5,
+		EdgeInset:       2,
+		ScrollOnly:      true,
+		FadeIn:          120 * time.Millisecond,
+		Hold:            200 * time.Millisecond,
+		FadeOut:         120 * time.Millisecond,
+		Thumb:           RGBA(0, 0, 0, 0.25),
+	}
+	tt := coreNewTester(func(c *context) {
+		coreScroll(c).Size(100, 100).ScrollbarStyle(style).Children(func() {
+			coreBox(c).Size(100, 400)
+		})
+	}, 100, 100)
+	tt.SetScale(1)
+	tt.Frame()
+	tt.Scroll(50, 50, 0, 40)
+	tt.Frame()
+	if tt.rt.untracked {
+		t.Fatal("ScrollOnly scrollbar set rt.untracked = true (broke repaintParts)")
+	}
+	partsBefore := tt.rt.partPaints
+	tt.Advance(60 * time.Millisecond)
+	if tt.rt.untracked {
+		t.Fatal("ScrollOnly fade-in frame set rt.untracked = true")
+	}
+	if tt.rt.partPaints <= partsBefore {
+		t.Fatalf("expected repaintParts during fade-in: before=%d after=%d", partsBefore, tt.rt.partPaints)
+	}
+}

@@ -501,7 +501,7 @@ func (p *Painter) element(e *node) {
 		p.clip = savedClip
 	}
 	if e.scrolls() && own {
-		p.scrollbars(e)
+		p.drawScrollbars(e)
 		if refreshPainter != nil {
 			refreshPainter(p, e)
 		}
