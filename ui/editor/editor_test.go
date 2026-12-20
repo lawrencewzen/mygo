@@ -334,7 +334,7 @@ func TestCodeEditorScrollbarTrackUnderMarks(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) { View(c, st).Fill() }, 800, 500)
 	tt.SetScale(1)
 	tt.Frame()
-	ed := st.ed
+	ed := &st.ed
 	img := tt.Image()
 	span := float32(ed.scrollMax()) + ed.viewH
 	y := int(float32(ed.view.heights.top(150))/span*500) + 1
@@ -345,6 +345,71 @@ func TestCodeEditorScrollbarTrackUnderMarks(t *testing.T) {
 	// Below the change, the track shows.
 	if got := img.RGBAAt(800-14+1, 400); (ui.Color{R: got.R, G: got.G, B: got.B, A: got.A}) != track {
 		t.Errorf("the track at y 400 is %v, want %v", got, track)
+	}
+}
+
+func TestCodeEditorScrollOnly(t *testing.T) {
+	var old, nw strings.Builder
+	for i := 0; i < 200; i++ {
+		line := fmt.Sprintf("line %d\n", i)
+		old.WriteString(line)
+		if i == 100 {
+			line = "changed\n"
+		}
+		nw.WriteString(line)
+	}
+	st := &State{Buffer: NewBuffer(nw.String()), DiffBase: NewBuffer(old.String())}
+	st.Scrollbar = ui.ScrollbarStyle{
+		TrackWidth: 14,
+		ThumbWidth: 4,
+		EdgeInset:  2,
+		ScrollOnly: true,
+		FadeIn:     100 * time.Millisecond,
+		Hold:       500 * time.Millisecond,
+		FadeOut:    200 * time.Millisecond,
+	}
+	tt := ui.NewTester(func(c *ui.Context) { View(c, st).Fill() }, 600, 400)
+	tt.SetScale(1)
+	ed := &st.ed
+	// Ordinary hover keeps thumb hidden and right edge acts as text.
+	tt.Move(594, 50)
+	tt.Frame()
+	if ed.barFade.Visible() {
+		t.Fatal("ScrollOnly thumb visible on ordinary hover")
+	}
+	if got := ed.regionAt(594, 50); got != regionText {
+		t.Fatalf("regionAt hidden ScrollOnly bar = %v, want regionText", got)
+	}
+	// Overview ruler mark stays painted even when thumb is hidden.
+	img := tt.Image()
+	span := float32(ed.scrollMax()) + ed.viewH
+	markY := int(float32(ed.view.heights.top(100))/span*400) + 1
+	if img.RGBAAt(600-14+1, markY) == img.RGBAAt(300, markY) {
+		t.Fatalf("overview ruler change mark missing while ScrollOnly thumb is hidden (y=%d)", markY)
+	}
+	// Scrolling wakes the bar and makes the strip hittable.
+	tt.Scroll(300, 200, 0, 80)
+	tt.Frame()
+	tt.Advance(150 * time.Millisecond)
+	if !ed.barFade.Visible() || ed.barFade.Alpha() < 0.99 {
+		t.Fatalf("after scroll wake: visible=%v alpha=%v", ed.barFade.Visible(), ed.barFade.Alpha())
+	}
+	if got := ed.regionAt(594, 50); got != regionVScroll {
+		t.Fatalf("regionAt visible ScrollOnly bar = %v, want regionVScroll", got)
+	}
+	// Hovering visible bar keeps it alive past hold.
+	tt.Move(594, 50)
+	tt.Frame()
+	tt.Advance(900 * time.Millisecond)
+	if !ed.barFade.Visible() {
+		t.Fatal("hovering visible ScrollOnly bar did not keep it alive")
+	}
+	// Moving off the bar lets it fade out.
+	tt.Move(300, 200)
+	tt.Frame()
+	tt.Advance(900 * time.Millisecond)
+	if ed.barFade.Visible() {
+		t.Fatalf("ScrollOnly bar did not fade out: alpha=%v", ed.barFade.Alpha())
 	}
 }
 

@@ -153,6 +153,7 @@ func (v *view) paint(p *ui.Painter, r ui.Rect) {
 	}
 	v.scrollbar = t.term.Scrollbar()
 	v.barStyle = ui.ScrollbarStyle{}.Resolve(p.Theme())
+	v.frameNow = p.Now()
 	contrast := t.opts.MinimumContrast
 	tc, tr := t.term.Size()
 	v.matches, v.matchBuf = t.viewportMatches(v.matches, v.matchBuf, tc, tr)
@@ -1010,6 +1011,29 @@ func (v *view) drawPreedit(p *ui.Painter, ox, oy, cw, ch, base float32) {
 // the terminal or drags the thumb; in the terminal's text color, as its
 // colors are its own.
 func (v *view) drawScrollbar(p *ui.Painter, r ui.Rect) {
+	if v.barStyle.ScrollOnly {
+		if v.scrollbar.Total <= v.scrollbar.Len {
+			v.barFade.Reset()
+			return
+		}
+		keepAlive := v.barHeld || (v.barFade.Visible() && v.barHover)
+		alpha, anim, wait := v.barFade.Advance(p.Now(), keepAlive, v.barStyle)
+		if anim {
+			p.AnimationFrame()
+		} else if wait > 0 {
+			p.After(wait)
+		}
+		if !v.barHeld && alpha <= 0.001 {
+			return
+		}
+		if v.barHeld && alpha < 1 {
+			alpha = 1
+		}
+		b := bar(v.scrollbar, r)
+		b.Style = v.barStyle
+		p.Scrollbar(b, ui.ScrollbarState{Hovered: v.barHover, Dragging: v.barHeld, Opacity: alpha, Color: color(v.colors.Foreground)})
+		return
+	}
 	if !v.inView && !v.barHeld {
 		return
 	}

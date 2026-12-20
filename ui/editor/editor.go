@@ -95,7 +95,11 @@ type sharedScroll struct {
 
 func (s *sharedScroll) setX(x float32) {
 	for _, ed := range s.eds {
+		before := ed.scrollX
 		ed.scrollX = max(0, min(x, ed.maxScrollX()))
+		if ed.scrollX != before {
+			ed.wakeScrollbar()
+		}
 	}
 }
 
@@ -106,7 +110,10 @@ func (s *sharedScroll) set(y float64) {
 	}
 	s.y = max(0, min(y, m))
 	for _, ed := range s.eds {
-		ed.scrollY = s.y
+		if ed.scrollY != s.y {
+			ed.scrollY = s.y
+			ed.wakeScrollbar()
+		}
 	}
 }
 
@@ -210,6 +217,7 @@ type editor struct {
 	// its ends are equal.
 	link       [2]int
 	scrollbar  scrollbarDrag
+	barFade    ui.ScrollbarFade
 	frameNow   time.Time
 	needsBuild bool
 	// stale tells that an edit found the buffer edited since the editor
@@ -652,6 +660,15 @@ func (ed *editor) scrollMax() float64 {
 		return max(0, total-float64(ed.view.lineHeight))
 	}
 	return max(0, total-float64(ed.viewH))
+}
+
+// wakeScrollbar wakes the editor's ScrollOnly scrollbar from user scroll activity.
+func (ed *editor) wakeScrollbar() {
+	now := ed.frameNow
+	if now.IsZero() {
+		now = time.Now()
+	}
+	ed.barFade.Wake(now)
 }
 
 // setScroll scrolls to y, keeping the place by its line.

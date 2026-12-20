@@ -1,5 +1,7 @@
 package ui
 
+import "time"
+
 // Scrollbar is the scroll bar of a view that scrolls itself rather than
 // through a scroll container, as a code editor or a terminal does, laid
 // out and painted as a scroll container's are, so that every bar of an app
@@ -78,6 +80,31 @@ type ScrollbarStyle struct {
 	// bar, and Active while it is dragged. Zero Thumb takes the theme's
 	// Scrollbar; zero Hover and Active take Thumb.
 	Thumb, Hover, Active Color
+	// EdgeInset, when > 0, anchors the thumb EdgeInset DIPs from the outer
+	// edge of the track (right edge for vertical LTR, left edge for vertical
+	// RTL, bottom edge for horizontal) instead of centering in TrackWidth.
+	EdgeInset float32
+	// HoverThumbWidth, when > 0, widens the thumb to HoverThumbWidth
+	// (clamped to TrackWidth) when hovered over the bar or dragged,
+	// expanding inward so the outer EdgeInset stays fixed. Zero keeps the
+	// legacy drag-only +2 growth.
+	HoverThumbWidth float32
+	// LengthScale compresses linear thumb length (inner * view/content *
+	// LengthScale). Zero means 1.
+	LengthScale float32
+	// MaxLength caps thumb length in DIPs. Zero means uncapped.
+	MaxLength float32
+	// MaxLengthRatio caps thumb length as a fraction of the inner track
+	// length. Zero means uncapped.
+	MaxLengthRatio float32
+	// ScrollOnly hides scroll bars on ordinary container hover, waking them
+	// only on scroll activity, holding while the pointer hovers a visible
+	// bar or drags it, and fading in and out smoothly.
+	ScrollOnly bool
+	// FadeIn, Hold, and FadeOut set the timing cadence for ScrollOnly bars.
+	// When ScrollOnly is true and zero, they default to 120ms, 700ms, and
+	// 350ms.
+	FadeIn, Hold, FadeOut time.Duration
 }
 
 // Resolve returns s with its zero fields filled from t, as Painter.Scrollbar
@@ -121,6 +148,44 @@ func (s ScrollbarStyle) Resolve(t *Theme) ScrollbarStyle {
 	if s.Active != (Color{}) {
 		base.Active = s.Active
 	}
+	if s.EdgeInset > 0 {
+		base.EdgeInset = s.EdgeInset
+	}
+	if s.HoverThumbWidth > 0 {
+		base.HoverThumbWidth = s.HoverThumbWidth
+	}
+	if s.LengthScale > 0 {
+		base.LengthScale = s.LengthScale
+	}
+	if s.MaxLength > 0 {
+		base.MaxLength = s.MaxLength
+	}
+	if s.MaxLengthRatio > 0 {
+		base.MaxLengthRatio = s.MaxLengthRatio
+	}
+	if s.ScrollOnly {
+		base.ScrollOnly = true
+	}
+	if s.FadeIn > 0 {
+		base.FadeIn = s.FadeIn
+	}
+	if s.Hold > 0 {
+		base.Hold = s.Hold
+	}
+	if s.FadeOut > 0 {
+		base.FadeOut = s.FadeOut
+	}
+	if base.ScrollOnly {
+		if base.FadeIn <= 0 {
+			base.FadeIn = defaultScrollbarFadeIn
+		}
+		if base.Hold <= 0 {
+			base.Hold = defaultScrollbarHold
+		}
+		if base.FadeOut <= 0 {
+			base.FadeOut = defaultScrollbarFadeOut
+		}
+	}
 	thumbWidth := base.ThumbWidth
 	if thumbWidth <= 0 {
 		thumbWidth = t.scrollbarWidth()
@@ -130,6 +195,10 @@ func (s ScrollbarStyle) Resolve(t *Theme) ScrollbarStyle {
 		width = thumbWidth + 6
 	}
 	thumbWidth = min(thumbWidth, width)
+	hoverThumbWidth := base.HoverThumbWidth
+	if hoverThumbWidth > 0 {
+		hoverThumbWidth = min(hoverThumbWidth, width)
+	}
 	radius := base.Radius
 	switch {
 	case radius > 0:
@@ -156,18 +225,139 @@ func (s ScrollbarStyle) Resolve(t *Theme) ScrollbarStyle {
 	return ScrollbarStyle{
 		TrackWidth: width, ThumbWidth: thumbWidth, Radius: radius, Square: base.Square, Flush: base.Flush,
 		MinLength: minLength, Track: base.Track, Thumb: thumb, Hover: hover, Active: active,
+		EdgeInset: base.EdgeInset, HoverThumbWidth: hoverThumbWidth,
+		LengthScale: base.LengthScale, MaxLength: base.MaxLength, MaxLengthRatio: base.MaxLengthRatio,
+		ScrollOnly: base.ScrollOnly, FadeIn: base.FadeIn, Hold: base.Hold, FadeOut: base.FadeOut,
 	}
 }
+
+const (
+	defaultScrollbarFadeIn  = 120 * time.Millisecond
+	defaultScrollbarHold    = 700 * time.Millisecond
+	defaultScrollbarFadeOut = 350 * time.Millisecond
+)
+
+// ScrollbarFade drives the fade-in, hold, and fade-out state machine for a
+// ScrollOnly scroll bar. Its zero value is hidden and ready to use.
+type ScrollbarFade struct {
+	lastScroll time.Time
+	at         time.Time
+	alpha      float32
+	visible    bool
+	woken      bool
+}
+
+// Wake wakes the scroll bar from scroll activity at now, reversing smoothly
+// from its current alpha if it was fading out.
+func (f *ScrollbarFade) Wake(now time.Time) {
+	f.woken = true
+	if !now.IsZero() {
+		f.lastScroll = now
+		f.at = now
+	}
+}
+
+// Advance steps the fade state to now and returns the opacity in [0, 1],
+// whether animation frames should be requested, and how long to wait before
+// fading out when holding steady without keepAlive.
+func (f *ScrollbarFade) Advance(now time.Time, keepAlive bool, style ScrollbarStyle) (alpha float32, animate bool, wait time.Duration) {
+	if !f.woken && !keepAlive {
+		f.alpha, f.visible = 0, false
+		return 0, false, 0
+	}
+	if now.IsZero() {
+		f.alpha, f.visible = 1, true
+		return 1, false, 0
+	}
+	if f.lastScroll.IsZero() {
+		f.lastScroll = now
+	}
+	if keepAlive {
+		f.woken = true
+		f.lastScroll = now
+	}
+	fadeIn, hold, fadeOut := style.FadeIn, style.Hold, style.FadeOut
+	if fadeIn <= 0 {
+		fadeIn = defaultScrollbarFadeIn
+	}
+	if hold <= 0 {
+		hold = defaultScrollbarHold
+	}
+	if fadeOut <= 0 {
+		fadeOut = defaultScrollbarFadeOut
+	}
+	prevAt := f.at
+	var dt time.Duration
+	if !prevAt.IsZero() && now.After(prevAt) {
+		dt = now.Sub(prevAt)
+	}
+	f.at = now
+	since := now.Sub(f.lastScroll)
+	if since < 0 {
+		since = 0
+	}
+	if keepAlive || since < hold {
+		if dt == 0 && f.alpha == 0 {
+			f.alpha = 0.05
+		} else if f.alpha < 1 {
+			f.alpha = min(1, f.alpha+float32(dt)/float32(fadeIn))
+		}
+		f.visible = f.alpha > 0.001
+		if f.alpha < 1 {
+			return f.alpha, true, 0
+		}
+		if keepAlive {
+			return 1, false, 0
+		}
+		return 1, false, hold - since
+	}
+	fadeStart := f.lastScroll.Add(hold)
+	fadeDT := dt
+	if !prevAt.IsZero() && prevAt.Before(fadeStart) {
+		fadeDT = now.Sub(fadeStart)
+		if fadeDT < 0 {
+			fadeDT = 0
+		}
+	}
+	if f.alpha > 0.001 {
+		if fadeDT == 0 {
+			f.visible = true
+			return f.alpha, true, 0
+		}
+		f.alpha = max(0, f.alpha-float32(fadeDT)/float32(fadeOut))
+	}
+	if f.alpha <= 0.001 {
+		f.alpha = 0
+		f.lastScroll = time.Time{}
+		f.at = time.Time{}
+		f.visible = false
+		f.woken = false
+		return 0, false, 0
+	}
+	f.visible = true
+	return f.alpha, true, 0
+}
+
+// Visible reports whether the last Advance had alpha > 0.001.
+func (f *ScrollbarFade) Visible() bool { return f.visible }
+
+// Alpha returns the current opacity in [0, 1].
+func (f *ScrollbarFade) Alpha() float32 { return f.alpha }
+
+// Reset clears the fade state to hidden.
+func (f *ScrollbarFade) Reset() { *f = ScrollbarFade{} }
 
 // ScrollbarState is how a Scrollbar paints: Dragging while the pointer
 // drags its thumb, which widens it, as a scroll container's; Hovered while
 // the pointer is over the bar, which colors it as Hover does; Color, if
 // not zero, colors it for a view whose colors are not the theme's, as a
-// terminal's, in place of the style's thumb colors.
+// terminal's, in place of the style's thumb colors; Opacity in (0, 1]
+// scales the track and thumb alpha (<= 0 means opaque 1.0).
 type ScrollbarState struct {
 	Dragging bool
 	Hovered  bool
 	Color    Color
+	Opacity  float32
 }
 
 // Scrolls reports whether the bar has anywhere to scroll, and so shows.
@@ -191,7 +381,7 @@ func (s Scrollbar) Thumb() (start, length float32) {
 // thumb returns the thumb's box along the bar, as style lays it out.
 func (s Scrollbar) thumb(style ScrollbarStyle) Rect {
 	pos, track := s.along()
-	return scrollThumb(pos, track, s.View, max(s.Content, s.View), s.Offset, style.MinLength, style.inset())
+	return scrollThumb(pos, track, s.View, max(s.Content, s.View), s.Offset, style)
 }
 
 // OffsetAt returns the offset that brings the thumb's start to start, as
@@ -225,9 +415,16 @@ func (s Scrollbar) trackRect(style ScrollbarStyle) Rect {
 }
 
 // thumbRect returns the thumb's box, the width of style.ThumbWidth across,
-// in the middle of the bar.
+// anchored EdgeInset from the outer edge when EdgeInset > 0 or centered in
+// the bar otherwise.
 func (s Scrollbar) thumbRect(style ScrollbarStyle) Rect {
 	t := s.thumb(style)
+	if style.EdgeInset > 0 {
+		if s.Horizontal {
+			return Rect{t.Y, s.Box.Y + s.Box.H - style.EdgeInset - style.ThumbWidth, t.H, style.ThumbWidth}
+		}
+		return Rect{s.Box.X + s.Box.W - style.EdgeInset - style.ThumbWidth, t.Y, style.ThumbWidth, t.H}
+	}
 	across := (style.TrackWidth - style.ThumbWidth) / 2
 	if s.Horizontal {
 		return Rect{t.Y, s.Box.Y + s.Box.H - style.TrackWidth + across, t.H, style.ThumbWidth}
@@ -238,7 +435,7 @@ func (s Scrollbar) thumbRect(style ScrollbarStyle) Rect {
 // Scrollbar paints the track and thumb of a scroll bar, as a scroll
 // container's, if it has anywhere to scroll.
 func (p *Painter) Scrollbar(s Scrollbar, st ScrollbarState) {
-	p.ScrollbarTrack(s)
+	p.scrollbarTrack(s, st.Opacity)
 	p.ScrollbarThumb(s, st)
 }
 
@@ -246,12 +443,16 @@ func (p *Painter) Scrollbar(s Scrollbar, st ScrollbarState) {
 // under what a view draws on the bar: a view with marks on its bar paints
 // the track, then the marks, then the thumb (ScrollbarThumb).
 func (p *Painter) ScrollbarTrack(s Scrollbar) {
+	p.scrollbarTrack(s, 0)
+}
+
+func (p *Painter) scrollbarTrack(s Scrollbar, opacity float32) {
 	if !s.Scrolls() {
 		return
 	}
 	style := s.Style.Resolve(p.Theme())
 	if style.Track.A > 0 {
-		p.Fill(s.trackRect(style), style.Track, 0)
+		p.Fill(s.trackRect(style), scrollbarAlpha(style.Track, opacity), 0)
 	}
 }
 
@@ -274,26 +475,58 @@ func (p *Painter) ScrollbarThumb(s Scrollbar, st ScrollbarState) {
 	case st.Hovered:
 		c = style.Hover
 	}
-	// A thumb with no room to grow changes color only while dragged, as
-	// VS Code's.
-	p.scrollThumbFill(s.thumbRect(style), s.Horizontal, st.Dragging && style.ThumbWidth+2 <= style.TrackWidth, c, style.Radius)
+	c = scrollbarAlpha(c, st.Opacity)
+	extra, radius := scrollThumbExtra(style, st.Hovered, st.Dragging)
+	p.scrollThumbFill(s.thumbRect(style), s.Horizontal, false, extra, c, radius)
 }
 
-// scrollThumbFill paints a thumb at bar, widened toward the view while
-// dragged, where it has room.
-func (p *Painter) scrollThumbFill(bar Rect, horizontal, grow bool, c Color, radius float32) {
-	if grow {
-		if horizontal {
-			bar.Y, bar.H = bar.Y-2, bar.H+2
-		} else {
-			bar.X, bar.W = bar.X-2, bar.W+2
+func scrollbarAlpha(c Color, opacity float32) Color {
+	if opacity <= 0 || opacity >= 1 {
+		return c
+	}
+	c.A = uint8(float32(c.A) * opacity)
+	return c
+}
+
+// scrollThumbExtra returns the inward width delta and corner radius for a
+// thumb in the given hover/drag state.
+func scrollThumbExtra(style ScrollbarStyle, hovered, dragging bool) (extra, radius float32) {
+	radius = style.Radius
+	if style.HoverThumbWidth > 0 {
+		if hovered || dragging {
+			target := min(style.HoverThumbWidth, style.TrackWidth)
+			extra = target - style.ThumbWidth
+			if !style.Square && (radius == 0 || radius == style.ThumbWidth/2) {
+				radius = target / 2
+			}
 		}
-		radius++
+		return extra, radius
+	}
+	// A thumb with no room to grow changes color only while dragged, as
+	// VS Code's.
+	if dragging && style.ThumbWidth+2 <= style.TrackWidth {
+		return 2, radius + 1
+	}
+	return 0, radius
+}
+
+// scrollThumbFill paints a thumb at bar, widened inward toward the view by
+// extra DIPs (leftward for vertical LTR, rightward for vertical RTL, upward
+// for horizontal).
+func (p *Painter) scrollThumbFill(bar Rect, horizontal, rtl bool, extra float32, c Color, radius float32) {
+	if extra != 0 {
+		if horizontal {
+			bar.Y, bar.H = bar.Y-extra, bar.H+extra
+		} else if rtl {
+			bar.W += extra
+		} else {
+			bar.X, bar.W = bar.X-extra, bar.W+extra
+		}
 	}
 	half := bar.W / 2
 	if horizontal {
 		half = bar.H / 2
 	}
-	radius = min(radius, half)
+	radius = min(max(radius, 0), half)
 	p.fill(bar, [4]float32{radius, radius, radius, radius}, c, 0, Color{})
 }

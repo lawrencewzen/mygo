@@ -1010,6 +1010,53 @@ func TestScrollbarOnHover(t *testing.T) {
 	}
 }
 
+func TestScrollbarScrollOnly(t *testing.T) {
+	doc := NewDocument(NewText(strings.Repeat("line\n", 200)))
+	var v *view
+	tt := ui.NewTester(func(c *ui.Context) {
+		th := *c.Theme()
+		th.ScrollbarStyle = ui.ScrollbarStyle{
+			TrackWidth: 12,
+			ThumbWidth: 4,
+			EdgeInset:  2,
+			ScrollOnly: true,
+			FadeIn:     100 * time.Millisecond,
+			Hold:       500 * time.Millisecond,
+			FadeOut:    200 * time.Millisecond,
+		}
+		c.SetTheme(&th)
+		Editor(c, doc).Fill()
+		v = doc.shownIn.Value()
+	}, 500, 400)
+	tt.SetScale(1)
+	tt.Move(495, 200)
+	tt.Frame()
+	if v.barFade.Visible() || v.overScrollbar(495) {
+		t.Fatalf("ScrollOnly bar active on ordinary hover: vis=%v over=%v", v.barFade.Visible(), v.overScrollbar(495))
+	}
+	// Scrolling up wakes the bar (editor starts scrolled to the caret at the end).
+	tt.Scroll(250, 200, 0, -80)
+	tt.Frame()
+	tt.Advance(150 * time.Millisecond)
+	if !v.barFade.Visible() || v.barFade.Alpha() < 0.99 {
+		t.Fatalf("after scroll wake: vis=%v alpha=%v", v.barFade.Visible(), v.barFade.Alpha())
+	}
+	// Moving onto the visible bar keeps it alive past hold.
+	tt.Move(495, 200)
+	tt.Frame()
+	tt.Advance(900 * time.Millisecond)
+	if !v.barFade.Visible() || !v.barHover {
+		t.Fatalf("hovering visible ScrollOnly bar did not keep alive: vis=%v hover=%v", v.barFade.Visible(), v.barHover)
+	}
+	// Moving off lets it fade out.
+	tt.Move(250, 200)
+	tt.Frame()
+	tt.Advance(900 * time.Millisecond)
+	if v.barFade.Visible() {
+		t.Fatalf("ScrollOnly bar did not fade out: alpha=%v", v.barFade.Alpha())
+	}
+}
+
 func TestAttachmentLinkBounds(t *testing.T) {
 	for _, readOnly := range []bool{false, true} {
 		t.Run(map[bool]string{false: "editable", true: "read-only"}[readOnly], func(t *testing.T) {

@@ -258,6 +258,7 @@ func (rt *engine) scrollTextSelection() {
 			dy = min(edge-bottom, edge) / 2
 		}
 		if dy != 0 && scrollBy(s, 0, dy) {
+			s.barFade.Wake(rt.now())
 			rt.animating = true
 		}
 		return

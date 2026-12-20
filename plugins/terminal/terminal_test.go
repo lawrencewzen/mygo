@@ -337,6 +337,67 @@ func TestScrollbarDrag(t *testing.T) {
 	}
 }
 
+func TestScrollbarScrollOnly(t *testing.T) {
+	loadLib(t)
+	term, err := New(Options{Conn: newPipe()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer term.Close()
+	tt := ui.NewTester(func(c *ui.Context) {
+		th := *c.Theme()
+		th.ScrollbarStyle = ui.ScrollbarStyle{
+			TrackWidth: 12,
+			ThumbWidth: 4,
+			EdgeInset:  2,
+			ScrollOnly: true,
+			FadeIn:     100 * time.Millisecond,
+			Hold:       500 * time.Millisecond,
+			FadeOut:    200 * time.Millisecond,
+		}
+		c.SetTheme(&th)
+		View(c, term).Fill().AutoFocus()
+	}, 400, 200)
+	tt.SetScale(1)
+	var b strings.Builder
+	for i := range 100 {
+		b.WriteString("line " + itoa(i) + "\r\n")
+	}
+	term.Feed([]byte(b.String()))
+	tt.Move(395, 100)
+	tt.Frame()
+	if term.v.barFade.Visible() {
+		t.Fatal("ScrollOnly bar visible on ordinary hover")
+	}
+	term.mu.Lock()
+	overHidden := term.v.overScrollbar(395, 100)
+	term.mu.Unlock()
+	if overHidden {
+		t.Fatal("hidden ScrollOnly bar intercepted pointer")
+	}
+	// Wheel scroll wakes the bar.
+	tt.Scroll(200, 100, 0, -120)
+	tt.Frame()
+	tt.Advance(150 * time.Millisecond)
+	if !term.v.barFade.Visible() || term.v.barFade.Alpha() < 0.99 {
+		t.Fatalf("after scroll wake: vis=%v alpha=%v", term.v.barFade.Visible(), term.v.barFade.Alpha())
+	}
+	// Hovering visible bar keeps it alive past hold.
+	tt.Move(395, 100)
+	tt.Frame()
+	tt.Advance(900 * time.Millisecond)
+	if !term.v.barFade.Visible() || !term.v.barHover {
+		t.Fatalf("hovering visible ScrollOnly bar did not keep alive: vis=%v hover=%v", term.v.barFade.Visible(), term.v.barHover)
+	}
+	// Moving off lets it fade out.
+	tt.Move(200, 100)
+	tt.Frame()
+	tt.Advance(900 * time.Millisecond)
+	if term.v.barFade.Visible() {
+		t.Fatalf("ScrollOnly bar did not fade out: alpha=%v", term.v.barFade.Alpha())
+	}
+}
+
 // A match that wraps from a row above the viewport shows on the rows of it
 // that the viewport shows.
 func TestSearchWrappedMatch(t *testing.T) {

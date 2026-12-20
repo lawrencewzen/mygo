@@ -152,6 +152,7 @@ func (rt *engine) scrollDragSelect() {
 		dx = speed(x, st.w)
 	}
 	if (dx != 0 || dy != 0) && scrollBy(st, dx, dy) {
+		st.barFade.Wake(rt.now())
 		rt.animating = true
 	}
 }

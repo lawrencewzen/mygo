@@ -605,6 +605,7 @@ func (rt *engine) pan(target uint64, axes Orientation, x, y, dx, dy float32, mom
 	}
 	if moved {
 		s.barsUntil = rt.now().Add(indicatorHold)
+		s.barFade.Wake(rt.now())
 		rt.requestFrame()
 	}
 	return moved

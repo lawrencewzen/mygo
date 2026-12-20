@@ -2320,6 +2320,9 @@ func (rt *engine) overScrollbar(id uint64) bool {
 	if s == nil || s.barFlags == 0 {
 		return false
 	}
+	if s.barStyle != nil && s.barStyle.ScrollOnly && !s.barsShown {
+		return false
+	}
 	x, y := s.local(rt.pointerX, rt.pointerY)
 	x += s.x
 	y += s.y

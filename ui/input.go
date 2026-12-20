@@ -470,11 +470,12 @@ func (rt *engine) pointerMove(x, y float32) {
 		s := d.st
 		g := s.scrollbarGeometry(s.x, s.y, d.contentW, d.contentH, s.scrollX, s.scrollY)
 		lx, ly := s.local(x, y)
-		travel := g.vTrack.H - 4 - g.v.H
+		barInset := 2 * s.barStyle.inset()
+		travel := g.vTrack.H - barInset - g.v.H
 		moved := ly + s.y - d.start
 		reach, now := d.contentH-float64(s.h), s.contentH-float64(s.h)
 		if d.horizontal {
-			travel = g.hTrack.W - 4 - g.h.W
+			travel = g.hTrack.W - barInset - g.h.W
 			moved = lx + s.x - d.start
 			reach, now = d.contentW-float64(s.w), s.contentW-float64(s.w)
 			if s.rtl {
@@ -491,6 +492,7 @@ func (rt *engine) pointerMove(x, y float32) {
 				y = offset
 			}
 			s.scrollTo(x, y)
+			s.barFade.Wake(rt.now())
 			rt.noteScrolled(s.id)
 		}
 		rt.pointerX, rt.pointerY = x, y
@@ -526,6 +528,12 @@ func (rt *engine) pointerMove(x, y float32) {
 			rt.chain = chain[:0]
 			// The pointer may have gone onto a scroll bar, or off it.
 			rt.updateCursor()
+		}
+		for _, id := range rt.hover {
+			if s := rt.states[id]; s != nil && s.barsShown && rt.overScrollbar(id) != s.barHovered {
+				rt.askLook()
+				break
+			}
 		}
 	}
 	if moved {
@@ -985,6 +993,7 @@ func (rt *engine) scroll(dx, dy float32, mods Modifiers, precise, momentum bool)
 			// A notch goes to the next place of a container that snaps.
 			if moved, took := rt.snapNotch(s, sx, sy); took {
 				if moved {
+					s.barFade.Wake(rt.now())
 					return
 				}
 				continue
@@ -999,6 +1008,7 @@ func (rt *engine) scroll(dx, dy float32, mods Modifiers, precise, momentum bool)
 		}
 		s.wheel = nil
 		if scrollBy(s, sx, sy) {
+			s.barFade.Wake(rt.now())
 			if s.snap != nil {
 				// It rests at a place once the fingers, and the momentum
 				// of their fling, settle.
@@ -1121,11 +1131,13 @@ func (rt *engine) scrollKey(mods Modifiers, key Key) bool {
 		if moved, took := rt.snapNotch(s, dx, dy); took {
 			// To the next place of a container that snaps.
 			if moved {
+				s.barFade.Wake(rt.now())
 				return true
 			}
 			continue
 		}
 		if scrollBy(s, dx, dy) {
+			s.barFade.Wake(rt.now())
 			rt.requestFrame()
 			return true
 		}
@@ -2276,6 +2288,7 @@ func (rt *engine) scrollbarPress(chain []uint64, x, y float32) bool {
 		default:
 			continue
 		}
+		s.barFade.Wake(rt.now())
 		rt.requestFrame()
 		return true
 	}

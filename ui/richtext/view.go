@@ -189,10 +189,12 @@ type view struct {
 	cursor    ui.Cursor
 	thumb     bool
 	inView    bool // the pointer is over the editor, which shows the scroll bar
+	barHover  bool
 	thumbGrab float32
 	// barStyle is how the scroll bar looks, the theme's as of the last
 	// paint.
-	barStyle   ui.ScrollbarStyle
+	barStyle ui.ScrollbarStyle
+	barFade  ui.ScrollbarFade
 	focused    bool
 	blinkStart time.Time
 	services   ui.Services
@@ -289,6 +291,9 @@ func build(c *ui.Context, doc *Document, options []EditorOptions, styled bool) u
 	v.setLook(t, styled)
 	v.sync()
 	v.inView = e.Hovered()
+	if !v.inView {
+		v.barHover = false
+	}
 	focused := e.Focused()
 	if focused != v.focused {
 		v.focused = focused

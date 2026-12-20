@@ -901,9 +901,32 @@ func (ed *editor) paintScrollbars(p *ui.Painter, r ui.Rect, f *frame) {
 	vertical, horizontal := ed.scrollbars()
 	// The thumbs and the carets' marks show while the pointer is over the
 	// editor, or drags a thumb, as a scroll container's do, or always
-	// when kept (KeepScrollbars), looking the same; the marks of changes,
-	// matches and diagnostics always.
+	// when kept (KeepScrollbars), looking the same; ScrollOnly bars wake
+	// on scroll activity and fade smoothly. The marks of changes, matches
+	// and diagnostics always show.
+	scrollOnly := ed.barStyle.ScrollOnly && !ed.o.keepScrollbars
 	shown := ed.pointerIn || ed.scrollbar.active || ed.o.keepScrollbars
+	var alpha float32
+	if scrollOnly {
+		if vertical || horizontal {
+			overBar := ed.barFade.Visible() && ed.pointerIn && (ed.region == regionVScroll || ed.region == regionHScroll)
+			var anim bool
+			var wait time.Duration
+			alpha, anim, wait = ed.barFade.Advance(p.Now(), ed.scrollbar.active || overBar, ed.barStyle)
+			if anim {
+				p.AnimationFrame()
+			} else if wait > 0 {
+				p.After(wait)
+			}
+			shown = ed.scrollbar.active || alpha > 0.001
+			if ed.scrollbar.active && alpha < 1 {
+				alpha = 1
+			}
+		} else {
+			ed.barFade.Reset()
+			shown = false
+		}
+	}
 	if vertical {
 		width := ed.barWidth()
 		x := r.X + r.W - width
@@ -974,19 +997,25 @@ func (ed *editor) paintScrollbars(p *ui.Painter, r ui.Rect, f *frame) {
 		}
 		// Carets.
 		if !ed.o.hideCaretMarker && len(ed.sels) <= 100 {
+			caretAlpha := float32(0.5)
+			if alpha > 0 {
+				caretAlpha *= alpha
+			}
 			for _, s := range ed.sels {
-				mark(h.top(v.text.LineOf(s.head)), 2, 0, width, ct.Text.Alpha(0.5))
+				mark(h.top(v.text.LineOf(s.head)), 2, 0, width, ct.Text.Alpha(caretAlpha))
 			}
 		}
 		p.ScrollbarThumb(bar, ui.ScrollbarState{
 			Hovered:  ed.pointerIn && ed.region == regionVScroll,
 			Dragging: ed.scrollbar.active && !ed.scrollbar.horizontal,
+			Opacity:  alpha,
 		})
 	}
 	if horizontal && shown {
 		p.Scrollbar(ed.barIn(r, true), ui.ScrollbarState{
 			Hovered:  ed.pointerIn && ed.region == regionHScroll,
 			Dragging: ed.scrollbar.active && ed.scrollbar.horizontal,
+			Opacity:  alpha,
 		})
 	}
 }

@@ -337,6 +337,7 @@ func (rt *engine) dragScroll() {
 			dy = (edge - bottom) / 2
 		}
 		if dy != 0 && scrollBy(s, 0, dy) {
+			s.barFade.Wake(rt.now())
 			rt.animating = true
 			// The element under the pointer changes as the content moves.
 			if d != nil && !d.native && !d.canceled {

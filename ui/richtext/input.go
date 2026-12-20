@@ -2,6 +2,7 @@ package richtext
 
 import (
 	"runtime"
+	"time"
 
 	"github.com/egoist/mygo/internal/rope"
 	"github.com/egoist/mygo/internal/text"
@@ -55,7 +56,11 @@ func (v *view) input(ev ui.InputEvent) bool {
 		return true
 	case ui.InputScroll:
 		// At an end, the wheel goes on to the containers around.
-		return v.scrollTo(v.scroll + float64(ev.DY))
+		if v.scrollTo(v.scroll + float64(ev.DY)) {
+			v.wakeScrollbar(ev.Time)
+			return true
+		}
+		return false
 	}
 	return false
 }
@@ -583,6 +588,7 @@ func (v *view) press(ev ui.InputEvent) bool {
 	v.pressLink = ""
 	if v.overScrollbar(ev.X) {
 		v.thumb = true
+		v.wakeScrollbar(ev.Time)
 		top, size := v.thumbBox()
 		if ev.Y >= top && ev.Y < top+size {
 			v.thumbGrab = ev.Y - top
@@ -625,27 +631,29 @@ func (v *view) press(ev ui.InputEvent) bool {
 func (v *view) move(ev ui.InputEvent) bool {
 	if v.thumb {
 		v.dragThumb(ev.Y)
+		v.wakeScrollbar(ev.Time)
 		return true
 	}
 	x, y := v.contentPoint(ev.X, ev.Y)
 	if !v.dragging {
+		barHover := v.overScrollbar(ev.X)
 		cursor := ui.CursorText
-		if _, box := v.taskBox(x, y); box || v.overScrollbar(ev.X) {
+		if _, box := v.taskBox(x, y); box || barHover {
 			cursor = ui.CursorDefault
 		} else if v.linkAt(x, y) != "" {
 			cursor = ui.CursorPointer
 		}
-		if cursor != v.cursor {
-			v.cursor = cursor
-			return true
-		}
-		return false
+		changed := barHover != v.barHover || cursor != v.cursor
+		v.barHover, v.cursor = barHover, cursor
+		return changed
 	}
 	// Near the edges, a drag scrolls.
 	if ev.Y < v.padY {
 		v.setScroll(max(0, v.scroll-float64(v.padY-ev.Y)))
+		v.wakeScrollbar(ev.Time)
 	} else if ev.Y > v.padY+v.viewH {
 		v.setScroll(v.scroll + float64(ev.Y-v.padY-v.viewH))
+		v.wakeScrollbar(ev.Time)
 	}
 	i, aff := v.positionAt(x, y)
 	switch v.dragUnit {
@@ -748,9 +756,20 @@ func (v *view) taskBox(x float32, y float64) (int, bool) {
 	return p, y >= top && y < top+float64(h)
 }
 
+// wakeScrollbar wakes the ScrollOnly scrollbar from user scroll activity.
+func (v *view) wakeScrollbar(now time.Time) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	v.barFade.Wake(now)
+}
+
 // overScrollbar reports whether x of the element is on the scroll bar.
 func (v *view) overScrollbar(x float32) bool {
 	if v.opts.NoScrollbar {
+		return false
+	}
+	if v.barStyle.ScrollOnly && !v.barFade.Visible() && !v.thumb {
 		return false
 	}
 	width := v.barStyle.TrackWidth

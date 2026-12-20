@@ -89,12 +89,35 @@ func (v *view) paint(p *ui.Painter, r ui.Rect) {
 		}
 	}
 	// The scroll bar while the pointer is over the editor or drags its
-	// thumb, as a scroll container's.
-	if !v.opts.NoScrollbar && (v.inView || v.thumb) {
+	// thumb, as a scroll container's; ScrollOnly bars wake on scroll
+	// activity and fade smoothly.
+	if !v.opts.NoScrollbar {
 		v.barStyle = ui.ScrollbarStyle{}.Resolve(p.Theme())
-		bar := v.bar()
-		bar.Box.X, bar.Box.Y = r.X, r.Y
-		p.Scrollbar(bar, ui.ScrollbarState{Hovered: v.inView, Dragging: v.thumb})
+		if v.barStyle.ScrollOnly {
+			if v.hs.top(len(v.paras)) > float64(v.viewH) {
+				keepAlive := v.thumb || (v.barFade.Visible() && v.inView && v.barHover)
+				alpha, anim, wait := v.barFade.Advance(p.Now(), keepAlive, v.barStyle)
+				if anim {
+					p.AnimationFrame()
+				} else if wait > 0 {
+					p.After(wait)
+				}
+				if v.thumb || alpha > 0.001 {
+					if v.thumb && alpha < 1 {
+						alpha = 1
+					}
+					bar := v.bar()
+					bar.Box.X, bar.Box.Y = r.X, r.Y
+					p.Scrollbar(bar, ui.ScrollbarState{Hovered: v.barHover, Dragging: v.thumb, Opacity: alpha})
+				}
+			} else {
+				v.barFade.Reset()
+			}
+		} else if v.inView || v.thumb {
+			bar := v.bar()
+			bar.Box.X, bar.Box.Y = r.X, r.Y
+			p.Scrollbar(bar, ui.ScrollbarState{Hovered: v.inView, Dragging: v.thumb})
+		}
 	}
 	v.moved()
 }

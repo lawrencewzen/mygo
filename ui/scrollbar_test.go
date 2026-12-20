@@ -1,6 +1,9 @@
 package ui
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 // A style's zero fields follow the theme: the thumb's color and width,
 // a bar six DIPs wider than the thumb, half its width as the corner, and
@@ -119,5 +122,264 @@ func TestScrollbarLikeContainer(t *testing.T) {
 	}
 	if got := g.OffsetAt(500); got != content-200 {
 		t.Errorf("OffsetAt below the track = %v, want %v", got, content-200)
+	}
+}
+
+func TestScrollbarStylePlanAResolve(t *testing.T) {
+	th := *DarkTheme()
+	th.ScrollbarStyle = ScrollbarStyle{
+		TrackWidth:      12,
+		ThumbWidth:      2,
+		EdgeInset:       2,
+		HoverThumbWidth: 6,
+		LengthScale:     0.5,
+		MaxLength:       120,
+		MaxLengthRatio:  0.4,
+		ScrollOnly:      true,
+	}
+	r := ScrollbarStyle{}.Resolve(&th)
+	if r.EdgeInset != 2 || r.HoverThumbWidth != 6 || r.LengthScale != 0.5 || r.MaxLength != 120 || r.MaxLengthRatio != 0.4 || !r.ScrollOnly {
+		t.Fatalf("theme inheritance failed: %+v", r)
+	}
+	if r.FadeIn != 120*time.Millisecond || r.Hold != 700*time.Millisecond || r.FadeOut != 350*time.Millisecond {
+		t.Fatalf("default ScrollOnly timings = (%v, %v, %v), want (120ms, 700ms, 350ms)", r.FadeIn, r.Hold, r.FadeOut)
+	}
+	over := ScrollbarStyle{
+		EdgeInset:       3,
+		HoverThumbWidth: 20, // clamped to TrackWidth (12)
+		LengthScale:     0.25,
+		MaxLength:       80,
+		MaxLengthRatio:  0.2,
+		FadeIn:          50 * time.Millisecond,
+		Hold:            200 * time.Millisecond,
+		FadeOut:         100 * time.Millisecond,
+	}.Resolve(&th)
+	if over.EdgeInset != 3 || over.HoverThumbWidth != 12 || over.LengthScale != 0.25 || over.MaxLength != 80 || over.MaxLengthRatio != 0.2 {
+		t.Fatalf("override failed: %+v", over)
+	}
+	if !over.ScrollOnly || over.FadeIn != 50*time.Millisecond || over.Hold != 200*time.Millisecond || over.FadeOut != 100*time.Millisecond {
+		t.Fatalf("timing override failed: %+v", over)
+	}
+}
+
+func TestScrollbarLengthAndOffsetAtRoundTrip(t *testing.T) {
+	style := ScrollbarStyle{
+		TrackWidth:     10,
+		ThumbWidth:     2,
+		Flush:          true,
+		MinLength:      20,
+		LengthScale:    0.5,
+		MaxLength:      100,
+		MaxLengthRatio: 0.3,
+	}.Resolve(nil)
+	// track=200, inner=200, view=200, content=250 -> linear=160, scaled=80, ratio cap=60, abs cap=100 -> 60
+	s := Scrollbar{Box: Rect{0, 0, 100, 200}, View: 200, Content: 250, Style: style}
+	_, length := s.Thumb()
+	if length < 59.99 || length > 60.01 {
+		t.Fatalf("thumb length = %v, want 60", length)
+	}
+	for _, off := range []float32{0, 10, 25, 50} {
+		s.Offset = off
+		start, _ := s.Thumb()
+		if got := s.OffsetAt(start); got < off-0.01 || got > off+0.01 {
+			t.Errorf("vertical OffsetAt(Thumb()) at %v = %v", off, got)
+		}
+	}
+	// Horizontal with absolute MaxLength cap smaller than ratio cap.
+	style.MaxLength = 40
+	sh := Scrollbar{Box: Rect{0, 0, 300, 100}, Horizontal: true, View: 300, Content: 400, Style: style}
+	_, hlen := sh.Thumb()
+	if hlen != 40 {
+		t.Fatalf("horizontal thumb length = %v, want 40", hlen)
+	}
+	for _, off := range []float32{0, 25, 50, 100} {
+		sh.Offset = off
+		start, _ := sh.Thumb()
+		if got := sh.OffsetAt(start); got < off-0.01 || got > off+0.01 {
+			t.Errorf("horizontal OffsetAt(Thumb()) at %v = %v", off, got)
+		}
+	}
+	// Tiny cap below MinLength stays clamped to MinLength.
+	style.MaxLength = 5
+	s.Style = style
+	if _, l := s.Thumb(); l != 20 {
+		t.Fatalf("cap below minLength gave %v, want 20", l)
+	}
+}
+
+func TestScrollbarEdgeInsetAndHoverWidth(t *testing.T) {
+	style := ScrollbarStyle{
+		TrackWidth:      12,
+		ThumbWidth:      2,
+		EdgeInset:       2,
+		HoverThumbWidth: 6,
+		Flush:           true,
+		MinLength:       20,
+		Thumb:           RGB(200, 50, 50),
+		Hover:           RGB(50, 200, 50),
+	}.Resolve(nil)
+	// Verify LTR/RTL/horizontal geometry helper directly.
+	gLTR := scrollBars(Rect{0, 0, 100, 100}, [4]float32{}, 400, 400, 0, 0, flagScrollX|flagScrollY, style, false)
+	if gLTR.v.X != 96 || gLTR.v.W != 2 {
+		t.Fatalf("LTR v thumb = %+v, want X=96 W=2", gLTR.v)
+	}
+	if gLTR.h.Y != 96 || gLTR.h.H != 2 {
+		t.Fatalf("LTR h thumb = %+v, want Y=96 H=2", gLTR.h)
+	}
+	gRTL := scrollBars(Rect{0, 0, 100, 100}, [4]float32{}, 400, 400, 0, 0, flagScrollX|flagScrollY, style, true)
+	if gRTL.v.X != 2 || gRTL.v.W != 2 {
+		t.Fatalf("RTL v thumb = %+v, want X=2 W=2", gRTL.v)
+	}
+	// Verify inward expansion keeps outer edge rock-steady and updates pill radius.
+	extra, radius := scrollThumbExtra(style, true, false)
+	if extra != 4 || radius != 3 {
+		t.Fatalf("hover extra=%v radius=%v, want 4, 3", extra, radius)
+	}
+	// Verify rendered pixels on a scroll container.
+	tt := coreNewTester(func(c *context) {
+		coreScroll(c).Size(100, 100).ScrollbarStyle(style).KeepScrollbars(true).Children(func() {
+			coreBox(c).Size(100, 400)
+		})
+	}, 100, 100)
+	tt.SetScale(1)
+	tt.Move(50, 50)
+	tt.Frame()
+	img := tt.Image()
+	bg := img.RGBAAt(10, 10)
+	// Resting: x=96..97 painted, x=94..95 background, x=98..99 background.
+	if img.RGBAAt(97, 10) == bg || img.RGBAAt(94, 10) != bg || img.RGBAAt(99, 10) != bg {
+		t.Fatalf("resting inset thumb pixels unexpected: 94=%v 97=%v 99=%v bg=%v", img.RGBAAt(94, 10), img.RGBAAt(97, 10), img.RGBAAt(99, 10), bg)
+	}
+	// Hover over bar: expands inward to x=92..97, outer edge at x=98..99 still clear!
+	tt.Move(95, 50)
+	tt.Frame()
+	img = tt.Image()
+	if img.RGBAAt(97, 10) == bg || img.RGBAAt(93, 10) == bg || img.RGBAAt(99, 10) != bg {
+		t.Fatalf("hovered inset thumb pixels unexpected: 93=%v 97=%v 99=%v bg=%v", img.RGBAAt(93, 10), img.RGBAAt(97, 10), img.RGBAAt(99, 10), bg)
+	}
+}
+
+func TestScrollbarFadeLifecycle(t *testing.T) {
+	style := ScrollbarStyle{ScrollOnly: true}.Resolve(nil)
+	var f ScrollbarFade
+	// Zero-clock safety.
+	if a, anim, wait := f.Advance(time.Time{}, false, style); a != 0 || anim || wait != 0 || f.Visible() {
+		t.Fatalf("unwoken advance = (%v, %v, %v, vis=%v)", a, anim, wait, f.Visible())
+	}
+	f.Wake(time.Time{})
+	if a, anim, wait := f.Advance(time.Time{}, false, style); a != 1 || anim || wait != 0 || !f.Visible() {
+		t.Fatalf("zero-clock wake advance = (%v, %v, %v, vis=%v)", a, anim, wait, f.Visible())
+	}
+	f.Reset()
+	if f.Visible() || f.Alpha() != 0 {
+		t.Fatalf("after Reset: vis=%v alpha=%v", f.Visible(), f.Alpha())
+	}
+	t0 := time.Unix(1000, 0)
+	f.Wake(t0)
+	a, anim, wait := f.Advance(t0, false, style)
+	if a != 0.05 || !anim || wait != 0 || !f.Visible() {
+		t.Fatalf("initial wake = (%v, %v, %v, vis=%v)", a, anim, wait, f.Visible())
+	}
+	// Halfway through fade-in (60ms of 120ms).
+	a, anim, _ = f.Advance(t0.Add(60*time.Millisecond), false, style)
+	if a < 0.5 || a >= 1 || !anim {
+		t.Fatalf("mid fade-in = (%v, %v)", a, anim)
+	}
+	// Complete fade-in (120ms): should wait for remainder of 700ms hold with animate=false.
+	a, anim, wait = f.Advance(t0.Add(120*time.Millisecond), false, style)
+	if a != 1 || anim || wait != 580*time.Millisecond {
+		t.Fatalf("at hold start = (%v, %v, %v), want (1, false, 580ms)", a, anim, wait)
+	}
+	// Timer fires exactly at end of hold (700ms): must NOT snap to 0.
+	a, anim, wait = f.Advance(t0.Add(700*time.Millisecond), false, style)
+	if a != 1 || !anim || wait != 0 {
+		t.Fatalf("at hold end = (%v, %v, %v), want (1, true, 0)", a, anim, wait)
+	}
+	// Mid fade-out (700 + 175ms).
+	a, anim, _ = f.Advance(t0.Add(875*time.Millisecond), false, style)
+	if a < 0.45 || a > 0.55 || !anim {
+		t.Fatalf("mid fade-out = (%v, %v)", a, anim)
+	}
+	// Wake again mid fade-out reverses smoothly from current alpha.
+	mid := a
+	f.Wake(t0.Add(875 * time.Millisecond))
+	a, anim, _ = f.Advance(t0.Add(900*time.Millisecond), false, style)
+	if a <= mid || !anim {
+		t.Fatalf("reverse wake = (%v, %v), want > %v", a, anim, mid)
+	}
+	// Complete fade-in and hold with keepAlive: no idle animation or timer.
+	f.Advance(t0.Add(1100*time.Millisecond), true, style)
+	a, anim, wait = f.Advance(t0.Add(2000*time.Millisecond), true, style)
+	if a != 1 || anim || wait != 0 {
+		t.Fatalf("keepAlive hold = (%v, %v, %v), want (1, false, 0)", a, anim, wait)
+	}
+	// Release keepAlive and fade out completely.
+	f.Advance(t0.Add(2700*time.Millisecond), false, style)
+	a, anim, wait = f.Advance(t0.Add(3100*time.Millisecond), false, style)
+	if a != 0 || anim || wait != 0 || f.Visible() {
+		t.Fatalf("after full fade-out = (%v, %v, %v, vis=%v)", a, anim, wait, f.Visible())
+	}
+}
+
+func TestScrollOnlyContainer(t *testing.T) {
+	style := ScrollbarStyle{
+		TrackWidth:      12,
+		ThumbWidth:      2,
+		EdgeInset:       2,
+		HoverThumbWidth: 6,
+		ScrollOnly:      true,
+		FadeIn:          100 * time.Millisecond,
+		Hold:            500 * time.Millisecond,
+		FadeOut:         200 * time.Millisecond,
+		Thumb:           RGB(220, 60, 60),
+		Hover:           RGB(60, 220, 60),
+	}
+	var st *state
+	clicked := 0
+	tt := coreNewTester(func(c *context) {
+		sc := coreScroll(c).Size(100, 100).ScrollbarStyle(style).Children(func() {
+			b := coreBox(c).Size(100, 400)
+			if b.Clicked() {
+				clicked++
+			}
+		})
+		st = sc.st
+	}, 100, 100)
+	tt.SetScale(1)
+	// Hovering over the container or right edge does NOT show the bar.
+	tt.Move(50, 50)
+	tt.Frame()
+	if st.barsShown || tt.rt.overScrollbar(st.id) {
+		t.Fatalf("ScrollOnly bar shown on ordinary hover: shown=%v over=%v", st.barsShown, tt.rt.overScrollbar(st.id))
+	}
+	// Clicking near the right edge when hidden passes through to content.
+	tt.Move(96, 15)
+	tt.Frame()
+	tt.Press(96, 15)
+	tt.Release(96, 15)
+	tt.Frame()
+	if clicked != 1 {
+		t.Fatalf("click near hidden ScrollOnly bar got clicked=%d, want 1", clicked)
+	}
+	// Scrolling wakes the bar.
+	tt.Scroll(50, 50, 0, 40)
+	tt.Frame()
+	tt.Advance(150 * time.Millisecond)
+	if !st.barsShown || st.barFade.Alpha() < 0.99 {
+		t.Fatalf("after scroll wake + fadeIn: shown=%v alpha=%v", st.barsShown, st.barFade.Alpha())
+	}
+	// Moving onto the visible bar keeps it alive past hold.
+	tt.Move(96, 15)
+	tt.Frame()
+	tt.Advance(1000 * time.Millisecond)
+	if !st.barsShown || !st.barHovered {
+		t.Fatalf("hovering visible ScrollOnly bar did not keep it alive: shown=%v barHovered=%v", st.barsShown, st.barHovered)
+	}
+	// Moving off the bar lets it fade out after hold + fadeOut.
+	tt.Move(50, 50)
+	tt.Frame()
+	tt.Advance(900 * time.Millisecond)
+	if st.barsShown || st.barFade.Visible() {
+		t.Fatalf("ScrollOnly bar did not fade out: shown=%v visible=%v alpha=%v", st.barsShown, st.barFade.Visible(), st.barFade.Alpha())
 	}
 }

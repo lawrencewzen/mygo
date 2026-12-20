@@ -154,6 +154,9 @@ const (
 
 func (ed *editor) regionAt(x, y float32) region {
 	vertical, horizontal := ed.scrollbars()
+	if ed.barStyle.ScrollOnly && !ed.o.keepScrollbars && !ed.barFade.Visible() && !ed.scrollbar.active {
+		vertical, horizontal = false, false
+	}
 	if vertical && x >= ed.r.W-ed.barWidth() {
 		return regionVScroll
 	}
@@ -451,6 +454,9 @@ func (ed *editor) wheel(ev ui.InputEvent) bool {
 		}
 		moved = moved || ed.scrollX != before
 	}
+	if moved {
+		ed.wakeScrollbar()
+	}
 	if moved && ed.gesture.active {
 		cx, cy := ed.toContent(ed.pointer.X, ed.pointer.Y)
 		ed.extendGesture(ed.offsetAt(cx, cy))
@@ -505,6 +511,7 @@ func (ed *editor) scrollbarPress(ev ui.InputEvent, horizontal bool) bool {
 		pos = ev.X
 	}
 	ed.scrollbar = scrollbarDrag{active: true, horizontal: horizontal}
+	ed.wakeScrollbar()
 	if pos >= t0 && pos <= t0+n {
 		ed.scrollbar.grab = pos - t0
 	} else {
@@ -515,6 +522,7 @@ func (ed *editor) scrollbarPress(ev ui.InputEvent, horizontal bool) bool {
 }
 
 func (ed *editor) dragScrollbar(ev ui.InputEvent) {
+	ed.wakeScrollbar()
 	bar := ed.bar(ed.scrollbar.horizontal)
 	if ed.scrollbar.horizontal {
 		ed.scrollX = bar.OffsetAt(ev.X - ed.scrollbar.grab)
@@ -882,6 +890,9 @@ func (ed *editor) autoscroll() bool {
 	}
 	if dy != 0 {
 		ed.setScrollShared(ed.scrollY + float64(edgeSpeed(dy)))
+		ed.wakeScrollbar()
+	} else if ed.scrollX != before {
+		ed.wakeScrollbar()
 	}
 	cx, cy := ed.toContent(ed.pointer.X, ed.pointer.Y)
 	if ed.gesture.mode == 3 {

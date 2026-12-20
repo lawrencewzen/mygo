@@ -304,6 +304,7 @@ func (f *listFrame) revealColumn(k int) {
 		dx = min(h.x+h.w-(st.x+st.w), h.x-st.x)
 	}
 	if dx != 0 && scrollBy(st, dx, 0) {
+		st.barFade.Wake(f.c.rt.now())
 		f.c.rt.consumed = true
 	}
 }

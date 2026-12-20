@@ -1650,27 +1650,15 @@ func (p *Painter) scrollbars(e *node) {
 	// (scrollbarPress). Kept, they show as on hover, so that the pointer
 	// coming over changes nothing.
 	hide, keep := st.barFlags == 0, st.barFlags&keepBarsVisible != 0
-	if !hide && !keep {
-		// The bars show on hover (hoverNeeds).
-		st.hoverLook = true
-	}
+	style := *st.barStyle
 	// A finger is no pointer hovering, on it or after it, however it ended: only
 	// a mouse or a trackpad, as on a tablet, shows them by being over them.
 	hovered = hovered && !rt.lastPointerTouch
-	st.barsShown = !hide && (keep || hovered || dragging)
-	style := *st.barStyle
-	fade := float32(1)
-	if !st.barsShown {
-		// A finger shows a thin thumb on no track for a moment as it moves
-		// the content, and it fades: no press takes it.
-		if touchBars == nil {
-			return
-		}
-		fade = touchBars(st, rt)
-		if hide || fade <= 0 {
-			return
-		}
-		style.TrackWidth, style.ThumbWidth, style.Track = touchIndicatorWidth, touchIndicatorWidth, Color{}
+	if hide {
+		st.barsShown = false
+		st.barHovered = false
+		st.hoverLook = false
+		return
 	}
 	w, h := st.contentW, st.contentH
 	x, y := st.scrollX, st.scrollY
@@ -1685,46 +1673,103 @@ func (p *Painter) scrollbars(e *node) {
 	g := scrollBars(Rect{e.x, e.y, st.w, st.h}, st.barInset, float32(w), float32(h), float32(x), float32(y), st.flags, style, st.rtl)
 	g.vertical = g.vertical && st.barFlags&flagScrollY != 0
 	g.horizontal = g.horizontal && st.barFlags&flagScrollX != 0
+	var overV, overH bool
+	fade := float32(1)
+	if style.ScrollOnly && !keep {
+		if !g.vertical && !g.horizontal {
+			st.barsShown = false
+			st.barHovered = false
+			st.hoverLook = false
+			st.barFade.Reset()
+			return
+		}
+		if hovered && (st.barFade.Visible() || dragging) {
+			lx, ly := st.local(rt.pointerX, rt.pointerY)
+			lx, ly = lx+e.x, ly+e.y
+			overV = g.vertical && g.vTrack.Contains(lx, ly)
+			overH = g.horizontal && g.hTrack.Contains(lx, ly)
+		}
+		keepAlive := dragging || overV || overH
+		alpha, anim, wait := st.barFade.Advance(e.c.now, keepAlive, style)
+		st.barsShown = dragging || alpha > 0.001
+		st.barHovered = st.barsShown && (overV || overH)
+		st.hoverLook = st.barsShown
+		if anim {
+			p.AnimationFrame()
+		} else if wait > 0 {
+			p.After(wait)
+		}
+		if !st.barsShown {
+			return
+		}
+		fade = alpha
+		if dragging && fade < 1 {
+			fade = 1
+		}
+	} else {
+		if !keep {
+			// The bars show on hover (hoverNeeds).
+			st.hoverLook = true
+		}
+		st.barsShown = keep || hovered || dragging
+		if !st.barsShown {
+			st.barHovered = false
+			// A finger shows a thin thumb on no track for a moment as it moves
+			// the content, and it fades: no press takes it.
+			if touchBars == nil {
+				return
+			}
+			fade = touchBars(st, rt)
+			if fade <= 0 {
+				return
+			}
+			style.TrackWidth, style.ThumbWidth, style.Track = touchIndicatorWidth, touchIndicatorWidth, Color{}
+			g = scrollBars(Rect{e.x, e.y, st.w, st.h}, st.barInset, float32(w), float32(h), float32(x), float32(y), st.flags, style, st.rtl)
+			g.vertical = g.vertical && st.barFlags&flagScrollY != 0
+			g.horizontal = g.horizontal && st.barFlags&flagScrollX != 0
+		} else if hovered {
+			lx, ly := st.local(rt.pointerX, rt.pointerY)
+			lx, ly = lx+e.x, ly+e.y
+			overV = g.vertical && g.vTrack.Contains(lx, ly)
+			overH = g.horizontal && g.hTrack.Contains(lx, ly)
+		}
+		st.barHovered = st.barsShown && (overV || overH)
+	}
 	if style.Track.A > 0 {
+		track := scrollbarAlpha(style.Track, fade)
 		if g.vertical {
-			p.Fill(g.vTrack, style.Track, 0)
+			p.Fill(g.vTrack, track, 0)
 		}
 		if g.horizontal {
-			p.Fill(g.hTrack, style.Track, 0)
+			p.Fill(g.hTrack, track, 0)
 		}
 	}
 	// Hover colors the bar the pointer is over, and both while kept, as
 	// they show as on hover.
-	var overV, overH bool
-	if hovered {
-		lx, ly := st.local(rt.pointerX, rt.pointerY)
-		lx, ly = lx+e.x, ly+e.y
-		overV = g.vertical && g.vTrack.Contains(lx, ly)
-		overH = g.horizontal && g.hTrack.Contains(lx, ly)
-	}
+	vDrag := dragging && !rt.scrollDrag.horizontal
+	hDrag := dragging && rt.scrollDrag.horizontal
 	vertical, horizontal := style.Thumb, style.Thumb
 	switch {
-	case dragging && !rt.scrollDrag.horizontal:
+	case vDrag:
 		vertical = style.Active
 	case keep || overV:
 		vertical = style.Hover
 	}
 	switch {
-	case dragging && rt.scrollDrag.horizontal:
+	case hDrag:
 		horizontal = style.Active
 	case keep || overH:
 		horizontal = style.Hover
 	}
-	if fade < 1 {
-		vertical.A = uint8(float32(vertical.A) * fade)
-		horizontal.A = uint8(float32(horizontal.A) * fade)
-	}
-	grow := style.ThumbWidth+2 <= style.TrackWidth
+	vertical = scrollbarAlpha(vertical, fade)
+	horizontal = scrollbarAlpha(horizontal, fade)
 	if g.vertical {
-		p.scrollThumbFill(g.v, false, grow && dragging && !rt.scrollDrag.horizontal, vertical, style.Radius)
+		extra, radius := scrollThumbExtra(style, overV, vDrag)
+		p.scrollThumbFill(g.v, false, st.rtl, extra, vertical, radius)
 	}
 	if g.horizontal {
-		p.scrollThumbFill(g.h, true, grow && dragging && rt.scrollDrag.horizontal, horizontal, style.Radius)
+		extra, radius := scrollThumbExtra(style, overH, hDrag)
+		p.scrollThumbFill(g.h, true, st.rtl, extra, horizontal, radius)
 	}
 }
 
@@ -1764,19 +1809,33 @@ func scrollBars(box Rect, inset [4]float32, w, h, x, y float32, flags uint32, st
 	top, right, bottom, left := inset[0], inset[1], inset[2], inset[3]
 	if g.vertical {
 		track := max(box.H-top-bottom-corner, 0)
-		g.vTrack = Rect{box.X + box.W - right - width, box.Y + top, width, track}
-		t := scrollThumb(box.Y+top, track, box.H, h, y, style.MinLength, style.inset())
-		g.v = Rect{box.X + box.W - right - width + (width-thumb)/2, t.Y, thumb, t.H}
+		rightEdge := box.X + box.W - right
+		g.vTrack = Rect{rightEdge - width, box.Y + top, width, track}
+		t := scrollThumb(box.Y+top, track, box.H, h, y, style)
+		if style.EdgeInset > 0 {
+			g.v = Rect{rightEdge - style.EdgeInset - thumb, t.Y, thumb, t.H}
+		} else {
+			g.v = Rect{rightEdge - width + (width-thumb)/2, t.Y, thumb, t.H}
+		}
 		if rtl {
 			g.vTrack.X = box.X + left
-			g.v.X = box.X + left + (width-thumb)/2
+			if style.EdgeInset > 0 {
+				g.v.X = box.X + left + style.EdgeInset
+			} else {
+				g.v.X = box.X + left + (width-thumb)/2
+			}
 		}
 	}
 	if g.horizontal {
 		track := max(box.W-left-right-corner, 0)
-		g.hTrack = Rect{box.X + left, box.Y + box.H - bottom - width, track, width}
-		t := scrollThumb(box.X+left, track, box.W, w, x, style.MinLength, style.inset())
-		g.h = Rect{t.Y, box.Y + box.H - bottom - width + (width-thumb)/2, t.H, thumb}
+		bottomEdge := box.Y + box.H - bottom
+		g.hTrack = Rect{box.X + left, bottomEdge - width, track, width}
+		t := scrollThumb(box.X+left, track, box.W, w, x, style)
+		if style.EdgeInset > 0 {
+			g.h = Rect{t.Y, bottomEdge - style.EdgeInset - thumb, t.H, thumb}
+		} else {
+			g.h = Rect{t.Y, bottomEdge - width + (width-thumb)/2, t.H, thumb}
+		}
 		if rtl {
 			g.hTrack.X += corner
 			// As far from the right of the track as the thumb would be
@@ -1789,14 +1848,31 @@ func scrollBars(box Rect, inset [4]float32, w, h, x, y float32, flags uint32, st
 
 // scrollThumb returns the thumb's position (Y) and length (H) along a
 // track starting at pos, track long, for a view of content of size content
-// scrolled by offset, no shorter than minLength, and inset from each end of
-// the track.
-func scrollThumb(pos, track, view, content, offset, minLength, inset float32) Rect {
+// scrolled by offset, laid out per style.
+func scrollThumb(pos, track, view, content, offset float32, style ScrollbarStyle) Rect {
+	minLength := style.MinLength
 	if minLength <= 0 {
 		minLength = 24
 	}
+	inset := style.inset()
 	inner := max(track-2*inset, 0)
-	thumb := min(max(inner*view/content, minLength), inner)
+	if content <= 0 {
+		return Rect{Y: pos + inset, H: 0}
+	}
+	scale := style.LengthScale
+	if scale <= 0 {
+		scale = 1
+	}
+	thumb := inner * view / content * scale
+	capLen := inner
+	if style.MaxLength > 0 {
+		capLen = min(capLen, max(minLength, style.MaxLength))
+	}
+	if style.MaxLengthRatio > 0 {
+		capLen = min(capLen, max(minLength, inner*style.MaxLengthRatio))
+	}
+	capLen = min(capLen, inner)
+	thumb = min(max(thumb, minLength), capLen)
 	travel := inner - thumb
 	at := float32(0)
 	if content > view {

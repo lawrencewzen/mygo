@@ -81,6 +81,7 @@ func (rt *engine) wheelScroll(s *state, dx, dy float32) {
 	if dy != 0 {
 		g.y.retarget(wheelTurn(&g.y, dy, float64(s.scrollY), &g.doneY), wheelAnimation)
 	}
+	s.barFade.Wake(now)
 	rt.noteScrolled(s.id)
 	rt.askScrollFrame()
 }
@@ -123,6 +124,9 @@ func (rt *engine) glideWheels(now time.Time) {
 		g.doneX, g.doneY = g.x.value, g.y.value
 		moved := scrollBy(s, float32(dx), float32(dy))
 		if moved {
+			if !g.reveal {
+				s.barFade.Wake(now)
+			}
 			rt.noteScrolled(s.id)
 		}
 		if !moved && (dx != 0 || dy != 0) || !g.x.moving && !g.x.pending && !g.y.moving && !g.y.pending {

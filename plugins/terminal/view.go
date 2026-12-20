@@ -217,6 +217,8 @@ type view struct {
 	// barStyle is how the scroll bar looks, the theme's as of the last
 	// paint.
 	barStyle ui.ScrollbarStyle
+	barFade  ui.ScrollbarFade
+	frameNow time.Time
 	barGrab  float32
 	// hover is the link Command is held over, which a click opens and
 	// which shows underlined, hoverLink what it opens and hoverPath
@@ -780,6 +782,7 @@ func (v *view) scrollBack(a Action) bool {
 	}
 	_, rows := t.term.Size()
 	page := max(rows-1, 1)
+	before := t.term.Scrollbar().Offset
 	switch a {
 	case ActionScrollPageUp:
 		t.term.ScrollBy(-page)
@@ -789,6 +792,9 @@ func (v *view) scrollBack(a Action) bool {
 		t.term.ScrollToTop()
 	case ActionScrollToBottom:
 		t.term.ScrollToBottom()
+	}
+	if t.term.Scrollbar().Offset != before {
+		v.wakeScrollbar(v.frameNow)
 	}
 	v.services.Invalidate()
 	return true
@@ -1268,12 +1274,23 @@ func (v *view) linkUnder(mods ui.Modifiers, x, y float32) (link string, path boo
 // scroll bar takes the pointer, in DIPs.
 const scrollbarStrip = 12
 
+// wakeScrollbar wakes the ScrollOnly scrollbar from user scroll activity.
+func (v *view) wakeScrollbar(now time.Time) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	v.barFade.Wake(now)
+}
+
 // overScrollbar reports whether the scroll bar takes the pointer at (x, y):
 // over its strip while there is a scrollback, which shows the bar, or
 // while it is dragged; t.mu is held.
 func (v *view) overScrollbar(x, y float32) bool {
 	if v.barHeld {
 		return true
+	}
+	if v.barStyle.ScrollOnly && !v.barFade.Visible() {
+		return false
 	}
 	width := v.barStyle.TrackWidth
 	if width <= 0 {
@@ -1292,8 +1309,12 @@ func (v *view) overScrollbar(x, y float32) bool {
 // rest of the strip by its middle, which comes to the pointer; the moves
 // until the release scroll the scrollback along. t.mu is held.
 func (v *view) scrollbarEvent(ev ui.InputEvent) bool {
+	if !ev.Time.IsZero() {
+		v.frameNow = ev.Time
+	}
 	if over := v.overScrollbar(ev.X, ev.Y); over != v.overBar {
 		v.overBar = over
+		v.barHover = over
 		v.services.Invalidate() // the pointer's shape
 	}
 	switch {
@@ -1311,6 +1332,7 @@ func (v *view) scrollbarEvent(ev ui.InputEvent) bool {
 			v.barGrab = ev.Y - y
 		}
 		v.barHeld = true
+		v.wakeScrollbar(ev.Time)
 		v.dragScrollbar(ev.Y)
 	default:
 		return false
@@ -1331,6 +1353,7 @@ func (v *view) dragScrollbar(y float32) {
 	to := int(math.Round(float64(b.OffsetAt(y - v.barGrab))))
 	if d := to - int(sb.Offset); d != 0 {
 		term.ScrollBy(d)
+		v.wakeScrollbar(v.frameNow)
 		v.services.Invalidate()
 	}
 }
@@ -1583,7 +1606,11 @@ func (v *view) scroll(ev ui.InputEvent) bool {
 			t.in.push(append([]byte(nil), v.keys.Encode(vt.KeyEvent{Action: vt.KeyPress, Key: key})...))
 		}
 	default:
+		before := t.term.Scrollbar().Offset
 		t.term.ScrollBy(rows)
+		if t.term.Scrollbar().Offset != before {
+			v.wakeScrollbar(ev.Time)
+		}
 	}
 	return true
 }

@@ -358,11 +358,19 @@ func (ed *editor) run(cmd Command) bool {
 		return true
 	case ScrollCursorCenter:
 		if cr, ok := ed.caretRect(ed.primary().head); ok {
+			before := ed.scrollY
 			ed.setScroll(float64(cr.Y) - float64(ed.viewH-ed.view.lineHeight)/2)
+			if ed.scrollY != before {
+				ed.wakeScrollbar()
+			}
 		}
 		return true
 	case ScrollLineUp, ScrollLineDown:
+		before := ed.scrollY
 		ed.scrollBy(float64(direction(cmd == ScrollLineUp)) * float64(ed.view.lineHeight))
+		if ed.scrollY != before {
+			ed.wakeScrollbar()
+		}
 		return true
 	case GoToDefinition:
 		if ed.o.onDefinition != nil {
