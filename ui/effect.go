@@ -66,13 +66,26 @@ func layerSide(n int) int {
 // effect over its box, or the canvas blurred. It paints nothing of e
 // outside p's clip.
 func (p *Painter) paintEffect(e *node) bool {
-	if e.effect == nil && e.blur <= 0 && e.cache == nil || e.effecting {
+	blur := e.effectiveBlur()
+	if blur <= 0 && e.st.blurPad != 0 {
+		e.st.blurPad = 0
+	}
+	if e.effect == nil && blur <= 0 && e.cache == nil || e.effecting {
 		return false
 	}
 	// A blur reaches 3 sigma: as far as it shows.
-	m := Point{3 * e.blur, 3 * e.blur}
+	m := Point{3 * blur, 3 * blur}
 	if e.effect != nil {
 		m = e.effect.EffectMargin()
+	} else if blur > 0 {
+		// Quantize blur margin up in 6 DIP steps (2 sigma) and hold it
+		// monotonically non-decreasing while blur > 0 so the offscreen canvas
+		// never resizes during a blur animation.
+		needPad := float32(math.Ceil(float64(blur)/2.0)) * 2.0 * 3.0
+		if needPad > e.st.blurPad {
+			e.st.blurPad = needPad
+		}
+		m = Point{e.st.blurPad, e.st.blurPad}
 	}
 	m.X, m.Y = max(m.X, 0), max(m.Y, 0)
 	grown := func(r Rect) Rect { return Rect{r.X - m.X, r.Y - m.Y, r.W + 2*m.X, r.H + 2*m.Y} }
@@ -80,15 +93,20 @@ func (p *Painter) paintEffect(e *node) bool {
 	// What the layer holds: the box for an effect, which draws over it;
 	// for a blur or a Cache, what the element paints, as far as it
 	// painted the last time too (inkArea), blurred as far as the blur
-	// shows.
+	// shows. Pure blur layers reuse keptLayer so their content is drawn
+	// once and shadow margins are included on the first pass.
+	keeper := e.cache
+	if keeper == nil && e.effect == nil && blur > 0 {
+		keeper = keptLayer{}
+	}
 	content, view := box, Rect{}
 	if e.effect == nil {
 		// Out of view, but for what the blur brings into it, nothing
 		// shows; but a kept layer holds what it holds wherever it shows,
 		// so as not to be drawn again as it moves.
 		view = grown(p.clipIn(e))
-		if e.cache != nil {
-			content, view = e.cache.area(e), everywhere
+		if keeper != nil {
+			content, view = keeper.area(e), everywhere
 		}
 		content = p.inkArea(e, content)
 	}
@@ -115,10 +133,11 @@ func (p *Painter) paintEffect(e *node) bool {
 		if cv, x0, y0, w, h = p.layer(e, from, ls); cv == nil {
 			return false // too large to render apart: as it is
 		}
-		render := layerPaint(e, -x0/ls, -y0/ls, p.lifting, view)
+		ox, oy := -x0/ls, -y0/ls
+		render := layerPaint(e, ox, oy, p.lifting, view)
 		hit := false
-		if e.cache != nil {
-			hit = e.cache.draw(cv, p, ls, w, h, render)
+		if keeper != nil {
+			hit = keeper.draw(cv, p, ls, w, h, ox, oy, view, render)
 		} else {
 			cv.drawPart(p, s, w, h, render)
 		}
@@ -141,7 +160,7 @@ func (p *Painter) paintEffect(e *node) bool {
 	}
 	// The canvas, blurred unless kept alone, in its pixels, where it was
 	// drawn from, faded with e's opacity as one image (paintGroup).
-	p.layerOp(cv, x0, y0, w, h, p.opacity*e.fade(), e.blur*s, q, still)
+	p.layerOp(cv, x0, y0, w, h, p.opacity*e.fade(), blur*s, q, still)
 	return true
 }
 
@@ -151,7 +170,7 @@ func (p *Painter) paintEffect(e *node) bool {
 func (p *Painter) layer(e *node, from Rect, s float32) (cv *Canvas, x0, y0 float32, w, h int) {
 	x0 = float32(math.Floor(float64(from.X * s)))
 	y0 = float32(math.Floor(float64(from.Y * s)))
-	if e.cache != nil {
+	if e.cache != nil || (e.effect == nil && e.effectiveBlur() > 0) {
 		w = int(math.Ceil(float64(from.W*s))) + 1
 		h = int(math.Ceil(float64(from.H*s))) + 1
 	} else {
@@ -170,8 +189,8 @@ func (p *Painter) layer(e *node, from Rect, s float32) (cv *Canvas, x0, y0 float
 	case cv.img.W < w || cv.img.H < h || cv.img.W-w >= 2*effectLayerStep || cv.img.H-h >= 2*effectLayerStep:
 		cv.resize(layerSide(w), layerSide(h))
 	}
-	// Drawn anew whenever it shows, unless kept (Cache).
-	cv.img.Transient = e.cache == nil
+	// Drawn anew whenever it shows, unless kept (Cache or pure Blur).
+	cv.img.Transient = e.cache == nil && (e.effect != nil || e.effectiveBlur() <= 0)
 	return cv, x0, y0, w, h
 }
 

@@ -3690,6 +3690,21 @@ func (_handle Element) AnimatePose(p Pose, a Animation) Element {
 	return wrapElement(_node.AnimatePose(p, a))
 }
 
+// AnimatePoseFrom is like AnimatePose, except that when the element was not
+// posed in the previous frame (such as on first mount), its pose starts at
+// from and immediately animates to to in frames that only paint, without
+// requiring a second build. If the element was posed in the previous frame,
+// from is ignored and it behaves identically to AnimatePose(to, a).
+func (_handle Element) AnimatePoseFrom(from Pose, to Pose, a Animation) Element {
+	_node := _handle.node()
+	if _node == nil {
+		return Element{}
+	}
+	_ctx := _node.c
+	_ = _ctx
+	return wrapElement(_node.AnimatePoseFrom(from, to, a))
+}
+
 // AnimateTo returns a value that goes to target as a says, and keeps
 // frames coming while it moves; key tells apart the animated values of
 // the element, which Animate, AnimateWith and Spring share. The value

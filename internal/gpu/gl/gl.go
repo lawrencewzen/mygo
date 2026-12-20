@@ -159,14 +159,13 @@ type Renderer struct {
 	ubo         uint32
 	shaderBytes []byte
 	// stops is the texture of the stops of gradients (uStops), stopsTex
-	// the scene drawn's, 0 for none; blurred are the textures of the images
-	// the frame draws blurred, the first used of them, and blurTmp the
-	// textures their passes go through.
-	stops    texture
-	stopsTex uint32
-	blurred  []target
-	used     int
-	blurTmp  [2]target
+	// the scene drawn's, 0 for none; blurCache caches blurred image
+	// textures across frames, and blurTmp holds the intermediate textures
+	// their passes go through.
+	stops     texture
+	stopsTex  uint32
+	blurCache gpu.BlurCache[target]
+	blurTmp   [2]target
 
 	b gpu.Builder
 
@@ -684,7 +683,6 @@ func (r *Renderer) Render(s *scene.Scene) error {
 
 func (r *Renderer) draw(s *scene.Scene) error {
 	r.frame++
-	r.used = 0
 	glActiveTexture(glTexture0)
 	if err := r.syncAtlas(&r.mask, s.MaskAtlas, glR8, glRed); err != nil {
 		return err
@@ -1058,39 +1056,69 @@ func (t *target) release() {
 	*t = target{}
 }
 
+func releaseBlurTarget(t *target) { t.release() }
+
+func validBlurTarget(t *target) bool { return t.tex != 0 }
+
 // blurImage computes the area of img that bk says blurred
-// (gpu.Builder.BlurredImage) into a texture of the frame's own, whose
-// rows go down as an image's, as internal/raster computes it, and returns
-// it, or 0. It leaves the framebuffer bound as it was.
+// (gpu.Builder.BlurredImage) into a cached texture whose rows go down as an
+// image's, as internal/raster computes it, and returns it, or 0. It leaves
+// the framebuffer bound as it was.
 func (r *Renderer) blurImage(img *scene.Image, bk scene.Backdrop) uintptr {
 	src := uint32(r.imageTexture(img))
 	w, h := bk.Size()
 	if src == 0 || w <= 0 || h <= 0 || w > r.maxSize || h > r.maxSize {
 		return 0
 	}
+	key := gpu.BlurKey{ImgID: img.ID(), Area: bk.Area, Down: bk.Down, Sigma: bk.Sigma, Radius: bk.Radius}
+	ver := img.Version()
+	if entry := r.blurCache.Lookup(key, ver, w, h, r.frame, validBlurTarget); entry != nil {
+		return uintptr(entry.Tex.tex)
+	}
 	var fb int32
 	glGetIntegerv(glFramebufferBinding, &fb)
 	defer glBindFramebuffer(glFramebuffer, uint32(fb))
-	for i := range r.blurTmp {
+	skipDown := bk.Radius > 0 && img.Scene == nil && img.GPU == nil && gpu.CanSkipBlurDown(img.W, img.H, bk)
+	needTmp := 0
+	if bk.Radius > 0 {
+		if skipDown {
+			needTmp = 1
+		} else {
+			needTmp = 2
+		}
+	}
+	for i := range needTmp {
 		if t := &r.blurTmp[i]; t.w < w || t.h < h {
 			if t.fit(max(w, t.w), max(h, t.h)) != nil {
 				return 0
 			}
 		}
 	}
-	if r.used == len(r.blurred) {
-		r.blurred = append(r.blurred, target{})
+	entry, needsAlloc := r.blurCache.Acquire(key, ver, w, h, r.frame, validBlurTarget, releaseBlurTarget)
+	out := &entry.Tex
+	if needsAlloc {
+		if out.fit(w, h) != nil {
+			r.blurCache.Delete(key, releaseBlurTarget)
+			return 0
+		}
+		r.blurCache.SetAllocated(entry, w, h)
 	}
-	out := &r.blurred[r.used]
-	r.used++
-	if out.fit(w, h) != nil {
-		return 0
-	}
+	r.blurCache.Trim(key, r.frame, releaseBlurTarget)
 	glDisable(glBlend)
 	glEnable(glScissorTest)
 	glBindVertexArray(r.passVAO)
 	glActiveTexture(glTexture0)
 	glBindTexture(glTexture2D, src)
+	if skipDown {
+		r.blur.set(gpu.ImageBlurPass(bk, [2]int32{1, 0}))
+		r.passInto(&r.blurTmp[0], w, h)
+		r.blur.set(gpu.ImageBlurPass(bk, [2]int32{0, 1}))
+		glBindTexture(glTexture2D, r.blurTmp[0].tex)
+		r.passInto(out, w, h)
+		glBindTexture(glTexture2D, 0)
+		glDisable(glScissorTest)
+		return uintptr(out.tex)
+	}
 	p := gpu.ImageDownPass(bk)
 	if img.Scene != nil {
 		// A canvas, whose rows go up: its row y is h-1-y.
@@ -1267,7 +1295,7 @@ func (r *Renderer) forget() {
 	}
 	clear(r.canvases)
 	clear(r.canvasTex)
-	r.stops, r.stopsTex, r.blurred, r.used, r.blurTmp = texture{}, 0, nil, 0, [2]target{}
+	r.stops, r.stopsTex, r.blurCache, r.blurTmp = texture{}, 0, gpu.BlurCache[target]{}, [2]target{}
 	r.held = false
 }
 
@@ -1306,13 +1334,10 @@ func (r *Renderer) Release() {
 	for _, t := range r.canvases {
 		r.deleteCanvas(t)
 	}
-	for i := range r.blurred {
-		r.blurred[i].release()
-	}
+	r.blurCache.ReleaseAll(releaseBlurTarget)
 	for i := range r.blurTmp {
 		r.blurTmp[i].release()
 	}
-	r.blurred, r.used = nil, 0
 	for _, tex := range []*uint32{&r.mask.tex, &r.color.tex, &r.empty, &r.grab.tex, &r.backdrop[0].tex, &r.backdrop[1].tex, &r.stops.tex} {
 		if *tex != 0 {
 			glDeleteTextures(1, tex)
@@ -1381,6 +1406,7 @@ func (r *Renderer) sweep() {
 			delete(r.canvases, key)
 		}
 	}
+	r.blurCache.Sweep(r.frame, 120, releaseBlurTarget)
 }
 
 // meets reports whether sc meets one of areas.

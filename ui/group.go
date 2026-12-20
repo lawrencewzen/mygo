@@ -198,7 +198,10 @@ func (p *Painter) groupLayer(e *node, flat *groupMark) bool {
 		}
 		// Drawn again only when what it holds changed, as Cache's, so
 		// that a group faded still, or fading, costs the GPU one image.
-		keptLayer{}.draw(cv, p, s, w, h, layerPaint(e, -x0/s, -y0/s, p.lifting, view))
+		ox, oy := -x0/s, -y0/s
+		if (keptLayer{}).draw(cv, p, s, w, h, ox, oy, view, layerPaint(e, ox, oy, p.lifting, view)) {
+			break
+		}
 		// What it painted beyond the layer, as a blur inside it, which the
 		// layer cut: drawn again, holding it.
 		more := intersect(inkUnion(from, p.keepInk(e, cv, x0, y0, s)), view)
@@ -221,7 +224,10 @@ func (p *Painter) groupLayer(e *node, flat *groupMark) bool {
 // dropGroupLayer lets go of the layer e painted into as a group, painting
 // flat or opaque now, unless its effect, blur or Cache paints into it.
 func (e *node) dropGroupLayer() {
-	if e.effect == nil && e.blur <= 0 && e.cache == nil {
+	if e.effectiveBlur() <= 0 {
+		e.st.blurPad = 0
+	}
+	if e.effect == nil && e.effectiveBlur() <= 0 && e.cache == nil {
 		e.st.effectLayer = nil
 	}
 }

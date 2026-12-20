@@ -40,6 +40,9 @@ var shaderSource string
 //go:embed effect.metal
 var effectSource string
 
+//go:embed blur.metal
+var blurShaderSource string
+
 // EffectSource returns the source of an effect's library: shader.metal
 // with EFFECT defined, the head of effect.metal, the effect's shader (see
 // scene.Effect), and the tail, which draws its instances with it
@@ -423,8 +426,9 @@ type Renderer struct {
 	// passes by pointer.
 	scissor mtlScissorRect
 	// lib is the library of the shader, which the pipelines of the classes
-	// of batches are made from as they are first used.
-	lib id
+	// of batches are made from as they are first used; blurLib holds the
+	// standalone linear-tap blur shader (blur.metal).
+	lib, blurLib id
 	// source, unless empty, is the shader's source for tests that draw with
 	// another (the upstream one), which has no function constants; pipes are the
 	// pipelines of the classes and the worker that makes them.
@@ -473,14 +477,13 @@ type Renderer struct {
 	video  videoState
 	// canvases are the textures canvases are drawn into.
 	canvases map[uint64]*canvasTexture
-	// blurred are the textures of the images the frame draws blurred
-	// (gpu.Builder.BlurredImage), the first used of them, and blurTmp the
-	// textures their passes go through; stopsTex is the texture of the
-	// stops of the scene drawn.
-	blurred  []texture
-	used     int
-	blurTmp  [2]texture
-	stopsTex id
+	// blurCache caches blurred image textures across frames (reusing them in
+	// place across changing blur sigmas), and blurTmp holds the intermediate
+	// textures their passes go through; stopsTex is the texture of the stops
+	// of the scene drawn.
+	blurCache gpu.BlurCache[texture]
+	blurTmp   [2]texture
+	stopsTex  id
 	frame    uint64
 	swept    uint64 // the frame of the last sweep
 	// Command buffers retain every resource used by their frame slot.
@@ -706,7 +709,20 @@ func (r *Renderer) makePipelines(f *formatState) (err error) {
 	if f.downPipe, err = r.passPipeline(lib, "down", f.format); err != nil {
 		return err
 	}
-	f.blurPipe, err = r.passPipeline(lib, "blur", f.format)
+	blurLib := lib
+	if r.source == "" {
+		if r.blurLib == 0 {
+			var errObj id
+			r.blurLib = send(r.device, "newLibraryWithSource:options:error:", nsString(blurShaderSource), 0, uintptr(unsafe.Pointer(&errObj)))
+		}
+		if r.blurLib != 0 {
+			blurLib = r.blurLib
+		}
+	}
+	f.blurPipe, err = r.passPipeline(blurLib, "blur", f.format)
+	if err != nil && blurLib != lib {
+		f.blurPipe, err = r.passPipeline(lib, "blur", f.format)
+	}
 	return err
 }
 
@@ -1203,7 +1219,6 @@ func (r *Renderer) prepare(s *scene.Scene) (cb id, built *scene.Scene, err error
 		return 0, nil, err
 	}
 	r.pipes.fallbacks = 0
-	r.used = 0
 	cb = send(r.queue, "commandBuffer")
 	if !r.checked {
 		if err := need(cb, "command buffer", "renderCommandEncoderWithDescriptor:", "commit", "presentDrawable:", "waitUntilScheduled", "waitUntilCompleted", "status", "blitCommandEncoder"); err != nil {
@@ -1594,10 +1609,16 @@ func (r *Renderer) syncStops(d *drawState) error {
 	return nil
 }
 
+func releaseBlurTexture(t *texture) {
+	release(&t.tex)
+	*t = texture{}
+}
+
+func validBlurTexture(t *texture) bool { return t.tex != 0 }
+
 // blurImage encodes into cb the passes blurring the area of img that bk
-// says (gpu.Builder.BlurredImage) into a texture of the frame's own, in
-// BGRA8 whatever the frame's format, as internal/raster computes them,
-// and returns it, or 0.
+// says (gpu.Builder.BlurredImage) into a cached texture in BGRA8 whatever
+// the frame's format, as internal/raster computes them, and returns it, or 0.
 func (r *Renderer) blurImage(cb id, img *scene.Image, bk scene.Backdrop) uintptr {
 	src := id(r.imageTexture(img))
 	w, h := bk.Size()
@@ -1610,7 +1631,21 @@ func (r *Renderer) blurImage(cb id, img *scene.Image, bk scene.Backdrop) uintptr
 			return 0
 		}
 	}
-	for i := range r.blurTmp {
+	key := gpu.BlurKey{ImgID: img.ID(), Area: bk.Area, Down: bk.Down, Sigma: bk.Sigma, Radius: bk.Radius}
+	ver := img.Version()
+	if entry := r.blurCache.Lookup(key, ver, w, h, r.frame, validBlurTexture); entry != nil {
+		return uintptr(entry.Tex.tex)
+	}
+	skipDown := gpu.CanSkipBlurDown(img.W, img.H, bk)
+	needTmp := 0
+	if bk.Radius > 0 {
+		if skipDown {
+			needTmp = 1
+		} else {
+			needTmp = 2
+		}
+	}
+	for i := range needTmp {
 		t := &r.blurTmp[i]
 		if t.w < w || t.h < h {
 			release(&t.tex)
@@ -1622,24 +1657,30 @@ func (r *Renderer) blurImage(cb id, img *scene.Image, bk scene.Backdrop) uintptr
 			t.w, t.h = nw, nh
 		}
 	}
-	if r.used == len(r.blurred) {
-		r.blurred = append(r.blurred, texture{})
-	}
-	out := &r.blurred[r.used]
-	r.used++
-	if out.tex == 0 || out.w != w || out.h != h {
-		release(&out.tex)
+	entry, needsAlloc := r.blurCache.Acquire(key, ver, w, h, r.frame, validBlurTexture, releaseBlurTexture)
+	out := &entry.Tex
+	if needsAlloc {
 		if out.tex = r.newTexture(w, h, pixelFormatBGRA8Unorm, usageRenderTarget|usageShaderRead, nil, 0); out.tex == 0 {
-			*out = texture{}
+			r.blurCache.Delete(key, releaseBlurTexture)
 			return 0
 		}
 		out.w, out.h = w, h
+		r.blurCache.SetAllocated(entry, w, h)
 	}
-	p := gpu.ImageDownPass(bk)
+	r.blurCache.Trim(key, r.frame, releaseBlurTexture)
 	if bk.Radius == 0 {
+		p := gpu.ImageDownPass(bk)
 		r.pass(cb, f.downPipe, src, out.tex, w, h, &p)
 		return uintptr(out.tex)
 	}
+	if skipDown {
+		p := gpu.ImageBlurPass(bk, [2]int32{1, 0})
+		r.pass(cb, f.blurPipe, src, r.blurTmp[0].tex, w, h, &p)
+		p = gpu.ImageBlurPass(bk, [2]int32{0, 1})
+		r.pass(cb, f.blurPipe, r.blurTmp[0].tex, out.tex, w, h, &p)
+		return uintptr(out.tex)
+	}
+	p := gpu.ImageDownPass(bk)
 	r.pass(cb, f.downPipe, src, r.blurTmp[0].tex, w, h, &p)
 	p = gpu.ImageBlurPass(bk, [2]int32{1, 0})
 	r.pass(cb, f.blurPipe, r.blurTmp[0].tex, r.blurTmp[1].tex, w, h, &p)
@@ -1991,10 +2032,7 @@ func (r *Renderer) releaseTextures() {
 		delete(r.canvases, key)
 	}
 	r.drawState.release()
-	for i := range r.blurred {
-		release(&r.blurred[i].tex)
-	}
-	r.blurred, r.used = nil, 0
+	r.blurCache.ReleaseAll(releaseBlurTexture)
 	for i := range r.blurTmp {
 		release(&r.blurTmp[i].tex)
 		r.blurTmp[i] = texture{}
@@ -2148,6 +2186,7 @@ func (r *Renderer) Release() {
 				release(&p.pipe)
 			}
 		}
+		release(&r.blurLib)
 		release(&r.lib)
 		release(&r.queue)
 		release(&r.device)
@@ -2200,4 +2239,5 @@ func (r *Renderer) sweep() {
 			delete(r.canvases, key)
 		}
 	}
+	r.blurCache.Sweep(r.frame, 120, releaseBlurTexture)
 }

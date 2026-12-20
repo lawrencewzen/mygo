@@ -403,11 +403,10 @@ type Renderer struct {
 	// stopsSRV the scene drawn's view of it, 0 for none; blurTmp the
 	// textures their passes go through, and blurCache the cached blurred
 	// images.
-	stops          texture
-	stopsSRV       uintptr
-	blurTmp        [2]texture
-	blurCache      map[blurKey]*blurEntry
-	blurCacheBytes int64
+	stops     texture
+	stopsSRV  uintptr
+	blurTmp   [2]texture
+	blurCache gpu.BlurCache[texture]
 
 	b gpu.Builder
 
@@ -850,13 +849,7 @@ func (r *Renderer) Release() {
 		free(&p.ps)
 	}
 	free(&r.shaderCB)
-	for _, entry := range r.blurCache {
-		free(&entry.tex.rtv)
-		free(&entry.tex.srv)
-		free(&entry.tex.tex)
-	}
-	r.blurCache = nil
-	r.blurCacheBytes = 0
+	r.blurCache.ReleaseAll(freeBlurTexture)
 	r.onPresent = nil
 	r.occluded = false
 	for _, t := range []*texture{&r.grab, &r.backdrop[0], &r.backdrop[1], &r.blurTmp[0], &r.blurTmp[1], &r.stops} {
@@ -1081,12 +1074,8 @@ func (r *Renderer) draw(s *scene.Scene) error {
 func (r *Renderer) drawFrame(s *scene.Scene) (bool, error) {
 	defer r.releaseShared()
 	r.frame++
-	if r.frame%60 == 0 && len(r.blurCache) > 0 {
-		for k, entry := range r.blurCache {
-			if r.frame-entry.lastFrame > 120 {
-				r.evictBlurCacheEntry(k, entry)
-			}
-		}
+	if r.frame%60 == 0 && r.blurCache.Len() > 0 {
+		r.blurCache.Sweep(r.frame, 120, freeBlurTexture)
 	}
 	if err := r.resize(s.Width, s.Height); err != nil {
 		return false, err
@@ -1538,36 +1527,14 @@ func (r *Renderer) syncStops(b *gpu.Builder) error {
 	return nil
 }
 
-const (
-	maxBlurCacheEntries = 32
-	maxBlurCacheBytes   = 32 << 20
-)
-
-type blurKey struct {
-	imgID  uint64
-	area   image.Rectangle
-	down   int
-	sigma  float32
-	radius int
+func freeBlurTexture(t *texture) {
+	free(&t.rtv)
+	free(&t.srv)
+	free(&t.tex)
+	*t = texture{}
 }
 
-type blurEntry struct {
-	tex       texture
-	ver       uint64
-	lastFrame uint64
-	bytes     int64
-}
-
-func (r *Renderer) evictBlurCacheEntry(k blurKey, entry *blurEntry) {
-	free(&entry.tex.rtv)
-	free(&entry.tex.srv)
-	free(&entry.tex.tex)
-	r.blurCacheBytes -= entry.bytes
-	if r.blurCacheBytes < 0 {
-		r.blurCacheBytes = 0
-	}
-	delete(r.blurCache, k)
-}
+func validBlurTexture(t *texture) bool { return t.tex != 0 }
 
 // blurImage computes the area of img that bk says blurred
 // (gpu.Builder.BlurredImage) into a cached texture keyed by image ID, version,
@@ -1579,66 +1546,37 @@ func (r *Renderer) blurImage(img *scene.Image, bk scene.Backdrop) uintptr {
 	if src == 0 || w <= 0 || h <= 0 {
 		return 0
 	}
-	key := blurKey{imgID: img.ID(), area: bk.Area, down: bk.Down, sigma: bk.Sigma, radius: bk.Radius}
+	key := gpu.BlurKey{ImgID: img.ID(), Area: bk.Area, Down: bk.Down, Sigma: bk.Sigma, Radius: bk.Radius}
 	ver := img.Version()
-	if r.blurCache != nil {
-		if entry, ok := r.blurCache[key]; ok && entry.ver == ver && entry.tex.tex != 0 && entry.tex.w == w && entry.tex.h == h {
-			entry.lastFrame = r.frame
-			return entry.tex.srv
-		}
-		for k, e := range r.blurCache {
-			if k.imgID == key.imgID && e.ver != ver && e.lastFrame != r.frame {
-				r.evictBlurCacheEntry(k, e)
-			}
+	if entry := r.blurCache.Lookup(key, ver, w, h, r.frame, validBlurTexture); entry != nil {
+		return entry.Tex.srv
+	}
+	skipDown := gpu.CanSkipBlurDown(img.W, img.H, bk)
+	needTmp := 0
+	if bk.Radius > 0 {
+		if skipDown {
+			needTmp = 1
+		} else {
+			needTmp = 2
 		}
 	}
-	for i := range r.blurTmp {
+	for i := range needTmp {
 		if t := &r.blurTmp[i]; t.w < w || t.h < h {
 			if r.newTarget(t, max(w, t.w), max(h, t.h), true) != nil {
 				return 0
 			}
 		}
 	}
-	if r.blurCache == nil {
-		r.blurCache = make(map[blurKey]*blurEntry)
-	}
-	entry := r.blurCache[key]
-	if entry == nil {
-		entry = &blurEntry{}
-		r.blurCache[key] = entry
-	}
-	out := &entry.tex
-	if out.tex == 0 || out.w != w || out.h != h {
-		r.blurCacheBytes -= entry.bytes
-		if r.blurCacheBytes < 0 {
-			r.blurCacheBytes = 0
-		}
-		entry.bytes = 0
+	entry, needsAlloc := r.blurCache.Acquire(key, ver, w, h, r.frame, validBlurTexture, freeBlurTexture)
+	out := &entry.Tex
+	if needsAlloc {
 		if r.newTarget(out, w, h, true) != nil {
-			r.evictBlurCacheEntry(key, entry)
+			r.blurCache.Delete(key, freeBlurTexture)
 			return 0
 		}
-		entry.bytes = int64(w) * int64(h) * 4
-		r.blurCacheBytes += entry.bytes
+		r.blurCache.SetAllocated(entry, w, h)
 	}
-	entry.ver = ver
-	entry.lastFrame = r.frame
-	for len(r.blurCache) > maxBlurCacheEntries || r.blurCacheBytes > maxBlurCacheBytes {
-		var oldestKey blurKey
-		var oldestEntry *blurEntry
-		for k, e := range r.blurCache {
-			if k == key || e.lastFrame == r.frame {
-				continue
-			}
-			if oldestEntry == nil || e.lastFrame < oldestEntry.lastFrame {
-				oldestKey, oldestEntry = k, e
-			}
-		}
-		if oldestEntry == nil {
-			break
-		}
-		r.evictBlurCacheEntry(oldestKey, oldestEntry)
-	}
+	r.blurCache.Trim(key, r.frame, freeBlurTexture)
 	ctx := r.ctx
 	// No texture drawn into may be bound for reading.
 	var none [5]uintptr
@@ -1649,8 +1587,14 @@ func (r *Renderer) blurImage(img *scene.Image, bk scene.Backdrop) uintptr {
 	call(ctx, ctxIASetInputLayout, 0)
 	call(ctx, ctxVSSetShader, r.passVS, 0, 0)
 	call(ctx, ctxPSSetConstantBuffers, 1, 1, uintptr(unsafe.Pointer(&r.passCB)))
+	call(ctx, ctxPSSetSamplers, 0, 1, uintptr(unsafe.Pointer(&r.samp)))
 	if bk.Radius == 0 {
 		r.pass(r.downPS, src, out, w, h, gpu.ImageDownPass(bk))
+		return out.srv
+	}
+	if skipDown {
+		r.pass(r.blurPS, src, &r.blurTmp[0], w, h, gpu.ImageBlurPass(bk, [2]int32{1, 0}))
+		r.pass(r.blurPS, r.blurTmp[0].srv, out, w, h, gpu.ImageBlurPass(bk, [2]int32{0, 1}))
 		return out.srv
 	}
 	r.pass(r.downPS, src, &r.blurTmp[0], w, h, gpu.ImageDownPass(bk))
@@ -1676,6 +1620,7 @@ func (r *Renderer) readBackdrop(bk scene.Backdrop) {
 	call(ctx, ctxIASetInputLayout, 0)
 	call(ctx, ctxVSSetShader, r.passVS, 0, 0)
 	call(ctx, ctxPSSetConstantBuffers, 1, 1, uintptr(unsafe.Pointer(&r.passCB)))
+	call(ctx, ctxPSSetSamplers, 0, 1, uintptr(unsafe.Pointer(&r.samp)))
 	w, h := bk.Size()
 	r.pass(r.downPS, r.grab.srv, &r.backdrop[0], w, h, gpu.DownPass(bk, [2]int32{int32(bk.Area.Min.X), int32(bk.Area.Min.Y)}))
 	if bk.Radius > 0 {

@@ -1052,6 +1052,8 @@ func ghostOf(e *node) *node {
 	// Its layer too (effectLayer), as an element taking the state in its
 	// place paints into its own: a canvas shows one content a frame.
 	st.effectLayer = nil
+	st.blurPad = 0
+	st.childReposedFrame = 0
 	// Its spans, and the styles they paint with, are its own: another
 	// element taking its state in its place, in this frame, made the
 	// state's its own already. A paragraph's spans are in a buffer of the

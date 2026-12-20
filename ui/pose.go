@@ -6,24 +6,29 @@ import "github.com/egoist/mygo/internal/scene"
 // AnimatePose moves it to: moved by X and Y DIPs, and by XPercent and
 // YPercent percent of its own width and height, as TranslatePercent
 // moves it, scaled by Scale around its TransformOrigin (0 keeps its size,
-// as 1 does), turned by Rotate degrees clockwise, and faded by Fade, from
-// 0, opaque, to 1, gone.
+// as 1 does), turned by Rotate degrees clockwise, faded by Fade, from
+// 0, opaque, to 1, gone, and blurred by Blur sigma in DIPs.
 type Pose struct {
 	X, Y, Scale, Rotate, Fade float32
 	XPercent, YPercent        float32
+	Blur                      float32
 }
 
 // vals returns the components of p, in the order of a pose's channels.
-func (p Pose) vals() [7]float32 {
+func (p Pose) vals() [8]float32 {
 	s := p.Scale
 	if s == 0 {
 		s = 1
 	}
-	return [7]float32{p.X, p.Y, s, p.Rotate, max(0, min(p.Fade, 1)), p.XPercent, p.YPercent}
+	return [8]float32{p.X, p.Y, s, p.Rotate, max(0, min(p.Fade, 1)), p.XPercent, p.YPercent, max(0, p.Blur)}
 }
 
 // poseFadeCh is the channel of a pose's Fade, the one that moves nothing.
-const poseFadeCh = 4
+// poseBlurCh is the channel of a pose's Blur.
+const (
+	poseFadeCh = 4
+	poseBlurCh = 7
+)
 
 // AnimatePose moves the element to p as a says, after its own transform
 // (Transform), and fades it, and returns the element. The element keeps
@@ -63,17 +68,31 @@ func (e *node) AnimatePose(p Pose, a Animation) *node {
 	if a.Duration == 0 {
 		a.Spring.physics()
 	}
-	e.pose, e.poseAnim, e.poseSet = p, a, true
+	e.pose, e.poseAnim, e.poseSet, e.poseHasFrom = p, a, true, false
 	linkGroups() // its Fade fades a group
 
 	scene.FoldTranslations() // renderers draw poses that only move as untransformed content
 	return e
 }
 
+// AnimatePoseFrom is like AnimatePose, except that when the element was not
+// posed in the previous frame (such as on first mount), its pose starts at
+// from and immediately animates to to in frames that only paint, without
+// requiring a second build. If the element was posed in the previous frame,
+// from is ignored and it behaves identically to AnimatePose(to, a).
+func (e *node) AnimatePoseFrom(from, to Pose, a Animation) *node {
+	for _, v := range from.vals() {
+		finiteTransform(v)
+	}
+	e.AnimatePose(to, a)
+	e.poseFrom, e.poseHasFrom = from, true
+	return e
+}
+
 // poseRec is what an element's AnimatePose keeps from frame to frame: the
 // channels of its pose, and the last frame that posed it.
 type poseRec struct {
-	ch    [7]channel
+	ch    [8]channel
 	frame uint64
 }
 
@@ -94,10 +113,14 @@ func (rt *engine) samplePose(e *node) {
 	to := e.pose.vals()
 	r := st.pose
 	if r == nil || r.frame+1 < rt.frame {
-		// Not posed in the frame before: it shows there at once.
+		// Not posed in the frame before: start at from if given, otherwise show at to at once.
 		r = &poseRec{}
 		st.pose = r
-		for i, v := range to {
+		start := to
+		if e.poseHasFrom {
+			start = e.poseFrom.vals()
+		}
+		for i, v := range start {
 			r.ch[i] = channel{value: float64(v), target: float64(v), at: now}
 		}
 	}
@@ -119,7 +142,7 @@ func (rt *engine) samplePose(e *node) {
 // for frames that paint while they move.
 func (rt *engine) showPose(e *node, r *poseRec) {
 	now := rt.c.now
-	var v [7]float32
+	var v [8]float32
 	for i := range r.ch {
 		// A channel at rest stays where it is until headFor moves it on,
 		// which advances it first.
@@ -150,6 +173,7 @@ func (rt *engine) showPose(e *node, r *poseRec) {
 		e.poseM = scene.Translation(v[0], v[1]).Mul(scene.Rotation(v[3])).Mul(scene.Scaling(v[2], v[2]))
 	}
 	e.poseFade = max(0, min(v[poseFadeCh], 1))
+	e.poseBlur = max(0, v[poseBlurCh])
 	if r.moving() || d.current(rt) && d.moving() {
 		rt.repainting, rt.repaintFull = true, true
 		rt.untracked = true // moving what is inside it
@@ -165,10 +189,35 @@ func (rt *engine) repose() {
 	for _, e := range rt.posed {
 		e.reposed = false
 		d := e.st.dragRec
-		if r := e.st.pose; r != nil && (r.moving() || d.current(rt) && d.moving()) {
-			rt.showPose(e, r)
-			e.reposed = true
-			rt.inkStale = true
+		if r := e.st.pose; r != nil {
+			wasMoving := r.moving()
+			if wasMoving || d.current(rt) && d.moving() {
+				rt.showPose(e, r)
+				e.reposed = true
+				rt.inkStale = true
+				if wasMoving && !r.moving() && len(rt.webPlaces) > 0 {
+					// A pose settled during a repaint-only frame: rebuild once
+					// so rt.placeWebViews() updates native web view bounds.
+					rt.animating = true
+				}
+				if e.poseBlur > 0 {
+					e.noCull = true
+				}
+				start := e.parent
+				if e.effect != nil {
+					// Effects bake e.fade() inside the layer (paint.go:363), so
+					// repose must invalidate e's own keptLayer as well.
+					start = e
+				}
+				for p := start; p != nil; p = p.parent {
+					if p.st != nil {
+						if p.st.childReposedFrame == rt.paintFrames {
+							break
+						}
+						p.st.childReposedFrame = rt.paintFrames
+					}
+				}
+			}
 		}
 	}
 	for _, e := range rt.posed {

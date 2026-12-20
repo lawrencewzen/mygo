@@ -5,6 +5,7 @@ package metal
 import (
 	"bytes"
 	_ "embed"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -936,11 +937,74 @@ func TestMatchesTheUpstreamShader(t *testing.T) {
 			sc := gputest.WithoutNewPaints(c.Scene)
 			got := renderRaw(t, r, sc, wide)
 			want := renderRaw(t, ref, sc, wide)
-			if d := differing(got, want); d != 0 {
+			if sceneHasBlur(sc) {
+				if d, mx := maxBlurDiff(got, want, wide); mx > blurTolerance(wide) {
+					t.Errorf("%s wide=%v: %d channels differ from the upstream shader (max=%d, tol=%d)", c.Name, wide, d, mx, blurTolerance(wide))
+				}
+			} else if d := differing(got, want); d != 0 {
 				t.Errorf("%s wide=%v: %d bytes differ from the upstream shader", c.Name, wide, d)
 			}
 		}
 	}
+}
+
+func sceneHasBlur(s *scene.Scene) bool {
+	for i := range s.Ops {
+		if s.Ops[i].Kind == scene.OpImage && s.Ops[i].Blur > 0 {
+			return true
+		}
+	}
+	for i := range s.Effects {
+		if s.Effects[i].Effect != nil && s.Effects[i].Effect.Backdrop && s.Effects[i].Blur > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// blurTolerance allows the tiny rounding difference between hardware bilinear
+// tap sampling and the upstream point-sampled blur pass: 1 LSB in BGRA8 and
+// 2 ULPs in RGBA16Float (<= 0.25/255).
+func blurTolerance(wide bool) int {
+	if wide {
+		return 2
+	}
+	return 1
+}
+
+func maxBlurDiff(got, want []byte, wide bool) (count, maxDiff int) {
+	if wide {
+		for i := 0; i+1 < len(got); i += 2 {
+			g := binary.LittleEndian.Uint16(got[i:])
+			w := binary.LittleEndian.Uint16(want[i:])
+			if g == w {
+				continue
+			}
+			d := int(g) - int(w)
+			if d < 0 {
+				d = -d
+			}
+			count++
+			if d > maxDiff {
+				maxDiff = d
+			}
+		}
+		return count, maxDiff
+	}
+	for i := range got {
+		if got[i] == want[i] {
+			continue
+		}
+		d := int(got[i]) - int(want[i])
+		if d < 0 {
+			d = -d
+		}
+		count++
+		if d > maxDiff {
+			maxDiff = d
+		}
+	}
+	return count, maxDiff
 }
 
 // TestCullTransformedShadows draws a shadow under a transform, scaled, rotated,

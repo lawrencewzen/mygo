@@ -479,6 +479,9 @@ type engine struct {
 	// hoverNeeds): whatever asks for a frame built anew (askBuild) clears
 	// it. painting tells that the frame is painting, for Hovered.
 	lookDue, painting bool
+	// lookFrame is the latest rt.paintFrames triggered by lookDue, so
+	// keptLayer redraws when a hover style change happens without a rebuild.
+	lookFrame uint64
 	// buildAsked tells that a frame built anew was asked for since the
 	// last one began (askBuild): one only painting for the hover's look
 	// is not asked for then, as that frame shows it.
@@ -1242,6 +1245,9 @@ func (rt *engine) repaintFrame(w, h, scale float32) {
 	// Hovers that change looks (lookDue) change what any element may
 	// paint: paint them whole too.
 	whole := rt.untracked || rt.lookDue
+	if rt.lookDue {
+		rt.lookFrame = rt.paintFrames
+	}
 	rt.lookDue = false
 	rt.repaintRate, rt.repaintFull, rt.untracked = 0, false, false
 	root := rt.c.root
@@ -1291,15 +1297,15 @@ func (rt *engine) askScrollFrame() {
 }
 
 type scrollPlan struct {
-	s                  *state
-	ls                 *ListState
-	e                  *node
-	newY               float64
-	dy                 float32
-	vpTop, vpBot       float32
-	newFirst, newLast  int
-	firstVis, lastVis  *node
-	topMax             float64
+	s                 *state
+	ls                *ListState
+	e                 *node
+	newY              float64
+	dy                float32
+	vpTop, vpBot      float32
+	newFirst, newLast int
+	firstVis, lastVis *node
+	topMax            float64
 }
 
 // tryScrollRepaint attempts to service a scroll-only frame by shifting
@@ -1427,9 +1433,18 @@ func (rt *engine) tryScrollRepaint(w, h, scale float32) bool {
 		return false
 	}
 	// Phase 2: apply all validated scroll shifts.
+	scrollFrame := rt.paintFrames + 1
 	for i := range plans {
 		pl := &plans[i]
 		s, ls, e := pl.s, pl.ls, pl.e
+		for p := e; p != nil; p = p.parent {
+			if p.st != nil {
+				if p.st.childReposedFrame == scrollFrame {
+					break
+				}
+				p.st.childReposedFrame = scrollFrame
+			}
+		}
 		s.scrollTo(s.scrollX, pl.newY)
 		if s.track != nil {
 			s.track.MaxY = float32(max(0, e.contentH-float64(e.h)))
@@ -1731,6 +1746,8 @@ func (rt *engine) pruneOne(id uint64, s *state) {
 	s.typed, s.typing = "", false
 	s.wheel = nil
 	s.effectLayer = nil
+	s.blurPad = 0
+	s.childReposedFrame = 0
 	if s.textAdapter != nil {
 		s.textAdapter.release()
 		s.textAdapter = nil

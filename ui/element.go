@@ -449,14 +449,18 @@ type node struct {
 	content    ContentTransition
 	contentSet bool
 	// pose is where AnimatePose moves it, as poseAnim says, when poseSet;
-	// poseM and poseFade are where it shows now. reposed tells, in a frame
-	// that only paints, that its pose moved.
-	pose     Pose
-	poseAnim Animation
-	poseSet  bool
-	poseM    scene.Affine
-	poseFade float32
-	reposed  bool
+	// poseFrom starts a newly posed element when poseHasFrom is true;
+	// poseM, poseFade and poseBlur are where it shows now. reposed tells,
+	// in a frame that only paints, that its pose moved.
+	pose        Pose
+	poseFrom    Pose
+	poseAnim    Animation
+	poseSet     bool
+	poseHasFrom bool
+	poseM       scene.Affine
+	poseFade    float32
+	poseBlur    float32
+	reposed     bool
 	// ink bounds, in the window, all that the element and those inside it
 	// may paint, as commit found it: x0, y0, x1, y1. Unless noCull, what
 	// it paints is no more than that, so that painting skips it where ink
@@ -1658,6 +1662,18 @@ func (e *node) BorderConicGradient(g ConicGradient) *node {
 // an element with an Effect draws through it instead. Hit testing, focus
 // and accessibility do not change: only what shows.
 func (e *node) Blur(sigma float32) *node { e.blur = max(sigma, 0); return e }
+
+// effectiveBlur returns the combined sigma of the element's Blur and its
+// pose's Blur, as Gaussians compose.
+func (e *node) effectiveBlur() float32 {
+	if e.poseBlur <= 0 {
+		return e.blur
+	}
+	if e.blur <= 0 {
+		return e.poseBlur
+	}
+	return addBlur(e.blur, e.poseBlur)
+}
 
 // Stripes draws stripes of c over the background, width DIPs wide with
 // gap DIPs between them, running at angle degrees clockwise from upwards:

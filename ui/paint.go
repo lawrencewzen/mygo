@@ -215,7 +215,8 @@ func (e *node) shadowMargin() float32 {
 	margin := float32(0)
 	for _, sh := range e.shadows {
 		if !sh.inset {
-			margin = max(margin, abs32(sh.x)+abs32(sh.y)+sh.blur+sh.spread)
+			// Match eachPainted's outer shadow extent (1.5*blur + 1).
+			margin = max(margin, abs32(sh.x)+abs32(sh.y)+1.5*sh.blur+sh.spread+1)
 		}
 	}
 	return margin
@@ -250,7 +251,7 @@ func (e *node) ringMargin() float32 {
 func (e *node) setInk(vis Rect) {
 	m := e.shadowMargin() + e.ringMargin()
 	ink := [4]float32{vis.X - m, vis.Y - m, vis.X + vis.W + m, vis.Y + vis.H + m}
-	no := e.isInline() || e.kind == kindText && e.first != nil || e.effect != nil || e.blur > 0 ||
+	no := e.isInline() || e.kind == kindText && e.first != nil || e.effect != nil || e.effectiveBlur() > 0 ||
 		e.flags&(flagDividers|flagDebug) != 0 || e.ghosts || e.leaving != 0 || e.st.trec != nil
 	clipped := e.flags&flagClip == flagClip || e.flags&(flagScrollX|flagScrollY) != 0
 	for ch := e.first; ch != nil; ch = ch.next {
@@ -347,6 +348,9 @@ func (p *Painter) element(e *node) {
 			// Faded out, as an Exit or a pose's Fade ends: nothing shows,
 			// and its layer drawn at an opacity of 0 would show whole, as
 			// an op's 0 means 1.
+			if e.st.effectLayer != nil {
+				e.dropGroupLayer()
+			}
 			return
 		}
 		if flat, grouped = paintGroup(p, e); !grouped {

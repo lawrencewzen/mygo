@@ -16,6 +16,9 @@ import (
 //go:embed shader.hlsl
 var shaderSource string
 
+//go:embed blur.hlsl
+var blurSource string
+
 // effectSource is the head and the tail of an effect's pixel shader,
 // around the line "// effect" (see EffectSource).
 //
@@ -93,13 +96,22 @@ type shaders struct {
 // with the compiler Windows has.
 func shaderCode() (code shaders, err error) {
 	if sourceSum() == shaderSum && !compileShaders {
-		return shaders{vertexShader, pixelShader, passVertexShader, downShader, blurShader}, nil
+		blur := blurShader
+		if b, berr := compile(blurSource, "blurps", "ps_4_0"); berr == nil {
+			blur = b
+		}
+		return shaders{vertexShader, pixelShader, passVertexShader, downShader, blur}, nil
 	}
 	for _, f := range []struct {
 		code          *[]byte
 		entry, target string
-	}{{&code.vs, "vs", "vs_4_0"}, {&code.ps, "ps", "ps_4_0"}, {&code.passVS, "passvs", "vs_4_0"}, {&code.down, "downps", "ps_4_0"}, {&code.blur, "blurps", "ps_4_0"}} {
+	}{{&code.vs, "vs", "vs_4_0"}, {&code.ps, "ps", "ps_4_0"}, {&code.passVS, "passvs", "vs_4_0"}, {&code.down, "downps", "ps_4_0"}} {
 		if *f.code, err = compileShader(f.entry, f.target); err != nil {
+			return shaders{}, err
+		}
+	}
+	if code.blur, err = compile(blurSource, "blurps", "ps_4_0"); err != nil {
+		if code.blur, err = compileShader("blurps", "ps_4_0"); err != nil {
 			return shaders{}, err
 		}
 	}

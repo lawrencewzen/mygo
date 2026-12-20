@@ -257,7 +257,7 @@ const maxLayerScaled = 4096
 // effect's layer or a blur's, which render in the window's pixels.
 func (p *Painter) layerScale(e *node, from Rect) (q float32, still bool) {
 	m := e.world
-	if !m.Set || e.effect != nil || e.blur > 0 {
+	if !m.Set || e.effect != nil || e.effectiveBlur() > 0 {
 		return 1, false
 	}
 	k := transformScale(m, e.x+e.w/2, e.y+e.h/2)

@@ -58,8 +58,8 @@ type layerKeeper interface {
 	// what it and those inside it paint around it.
 	area(e *node) Rect
 	// draw draws cv as Canvas.drawPart does, unless what fn paints is what
-	// it painted last. It reports whether a versioned cache hit skipped painting.
-	draw(cv *Canvas, p *Painter, scale float32, w, h int, fn func(cp *Painter)) bool
+	// it painted last. It reports whether a cache hit skipped painting.
+	draw(cv *Canvas, p *Painter, scale float32, w, h int, ox, oy float32, view Rect, fn func(cp *Painter)) bool
 }
 
 type keptLayer struct {
@@ -114,20 +114,24 @@ func (keptLayer) area(e *node) Rect {
 // is drawn with changed: the last scene, which differ remembers, and
 // another to paint the next into.
 type layerCache struct {
-	spare      *scene.Scene
-	differ     scene.Differ
-	hasVer     bool
-	ver        uint64
-	w, h       int
-	scale      float32
-	atlasGen   uint64
-	theme      Theme
-	textParams scene.TextParams
-	hadAnim    bool
-	painted    bool
+	spare        *scene.Scene
+	differ       scene.Differ
+	hasVer       bool
+	ver          uint64
+	builtFrame   uint64
+	paintedFrame uint64
+	w, h         int
+	ox, oy       float32
+	view         Rect
+	scale        float32
+	atlasGen     uint64
+	theme        Theme
+	textParams   scene.TextParams
+	hadAnim      bool
+	painted      bool
 }
 
-func (kl keptLayer) draw(cv *Canvas, p *Painter, scale float32, w, h int, fn func(cp *Painter)) bool {
+func (kl keptLayer) draw(cv *Canvas, p *Painter, scale float32, w, h int, ox, oy float32, view Rect, fn func(cp *Painter)) bool {
 	c := cv.cache
 	if c == nil {
 		c = &layerCache{spare: &scene.Scene{}}
@@ -136,9 +140,15 @@ func (kl keptLayer) draw(cv *Canvas, p *Painter, scale float32, w, h int, fn fun
 	atlasGen := p.rt.text.AtlasGen()
 	th := *p.Theme()
 	tp := p.s.Text
-	if kl.hasVer && c.hasVer && c.ver == kl.ver && c.w == w && c.h == h &&
-		c.scale == scale && c.atlasGen == atlasGen && c.theme == th &&
-		c.textParams == tp && !c.hadAnim && c.painted {
+	verHit := kl.hasVer && c.hasVer && c.ver == kl.ver
+	repaintHit := p.lifting == nil && c.builtFrame == p.rt.frame &&
+		c.ox == ox && c.oy == oy && c.view == view &&
+		(p.owner == nil || p.owner.childReposedFrame <= c.paintedFrame) &&
+		c.paintedFrame >= p.rt.lookFrame
+	if c.painted && !c.hadAnim &&
+		c.w == w && c.h == h && c.scale == scale &&
+		c.atlasGen == atlasGen && c.theme == th && c.textParams == tp &&
+		(verHit || repaintHit) {
 		return true
 	}
 	last := cv.img.Scene
@@ -173,7 +183,8 @@ func (kl keptLayer) draw(cv *Canvas, p *Painter, scale float32, w, h int, fn fun
 	if !known || len(damage) > 0 || s.Scale != last.Scale || s.Drawn != last.Drawn {
 		cv.drawn(p)
 	}
-	c.hasVer, c.ver, c.w, c.h, c.scale, c.atlasGen = kl.hasVer, kl.ver, w, h, scale, atlasGen
+	c.hasVer, c.ver, c.builtFrame, c.paintedFrame = kl.hasVer, kl.ver, p.rt.frame, p.rt.paintFrames
+	c.w, c.h, c.ox, c.oy, c.view, c.scale, c.atlasGen = w, h, ox, oy, view, scale, atlasGen
 	c.theme, c.textParams, c.hadAnim, c.painted = th, tp, hadAnim, true
 	return false
 }

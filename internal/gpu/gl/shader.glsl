@@ -723,17 +723,93 @@ out vec4 passColor;
 
 void main() {
 	ivec2 at = ivec2(gl_FragCoord.xy);
-	vec4 c = vec4(0.0);
-	float sum = 0.0;
-	for (int o = -uRadius; o <= uRadius; o++) {
-		float x = float(o);
-		float w = uSigma > 0.0 ? exp(-(x * x) / (2.0 * uSigma * uSigma)) : 1.0;
-		ivec2 q = at + uDir * o;
-		sum += w;
-		if ((uMode & 1) != 0 && (any(lessThan(q, ivec2(0))) || any(greaterThan(q, uLimit)))) {
-			continue;
+	ivec2 zero = ivec2(0);
+	bool clearMode = (uMode & 1) != 0;
+	vec4 c = texelFetch(uSrc, clamp(at, zero, uLimit), 0);
+	float sum = 1.0;
+	if (uRadius <= 0) {
+		passColor = c;
+		return;
+	}
+	vec2 invSize = 1.0 / vec2(textureSize(uSrc, 0));
+	vec2 center = vec2(at) + 0.5;
+	vec2 dirF = vec2(uDir);
+	bool hasSigma = uSigma > 0.0;
+	float invTwoSigma2 = hasSigma ? -0.5 / (uSigma * uSigma) : 0.0;
+	float loWeight = 0.0;
+	float hiWeight = 0.0;
+	for (int o = 1; o <= uRadius; o += 2) {
+		float w1 = hasSigma ? exp(float(o * o) * invTwoSigma2) : 1.0;
+		if (o + 1 <= uRadius) {
+			float w2 = hasSigma ? exp(float((o + 1) * (o + 1)) * invTwoSigma2) : 1.0;
+			float wp = w1 + w2;
+			float off = float(o) + (wp > 0.0 ? w2 / wp : 0.0);
+			sum += 2.0 * wp;
+
+			ivec2 qp1 = at + uDir * o;
+			ivec2 qp2 = qp1 + uDir;
+			if (all(greaterThanEqual(qp1, zero)) && all(lessThanEqual(qp1, uLimit)) &&
+				all(greaterThanEqual(qp2, zero)) && all(lessThanEqual(qp2, uLimit))) {
+				c += textureLod(uSrc, (center + dirF * off) * invSize, 0.0) * wp;
+			} else if (clearMode) {
+				if (all(greaterThanEqual(qp1, zero)) && all(lessThanEqual(qp1, uLimit))) {
+					c += texelFetch(uSrc, qp1, 0) * w1;
+				}
+				if (all(greaterThanEqual(qp2, zero)) && all(lessThanEqual(qp2, uLimit))) {
+					c += texelFetch(uSrc, qp2, 0) * w2;
+				}
+			} else {
+				if (all(greaterThanEqual(qp1, zero)) && all(lessThanEqual(qp1, uLimit))) {
+					c += texelFetch(uSrc, qp1, 0) * w1;
+					hiWeight += w2;
+				} else {
+					hiWeight += wp;
+				}
+			}
+
+			ivec2 qn1 = at - uDir * o;
+			ivec2 qn2 = qn1 - uDir;
+			if (all(greaterThanEqual(qn1, zero)) && all(lessThanEqual(qn1, uLimit)) &&
+				all(greaterThanEqual(qn2, zero)) && all(lessThanEqual(qn2, uLimit))) {
+				c += textureLod(uSrc, (center - dirF * off) * invSize, 0.0) * wp;
+			} else if (clearMode) {
+				if (all(greaterThanEqual(qn1, zero)) && all(lessThanEqual(qn1, uLimit))) {
+					c += texelFetch(uSrc, qn1, 0) * w1;
+				}
+				if (all(greaterThanEqual(qn2, zero)) && all(lessThanEqual(qn2, uLimit))) {
+					c += texelFetch(uSrc, qn2, 0) * w2;
+				}
+			} else {
+				if (all(greaterThanEqual(qn1, zero)) && all(lessThanEqual(qn1, uLimit))) {
+					c += texelFetch(uSrc, qn1, 0) * w1;
+					loWeight += w2;
+				} else {
+					loWeight += wp;
+				}
+			}
+		} else {
+			sum += 2.0 * w1;
+			ivec2 qp = at + uDir * o;
+			if (all(greaterThanEqual(qp, zero)) && all(lessThanEqual(qp, uLimit))) {
+				c += texelFetch(uSrc, qp, 0) * w1;
+			} else if (!clearMode) {
+				hiWeight += w1;
+			}
+			ivec2 qn = at - uDir * o;
+			if (all(greaterThanEqual(qn, zero)) && all(lessThanEqual(qn, uLimit))) {
+				c += texelFetch(uSrc, qn, 0) * w1;
+			} else if (!clearMode) {
+				loWeight += w1;
+			}
 		}
-		c += texelFetch(uSrc, clamp(q, ivec2(0), uLimit), 0) * w;
+	}
+	if (!clearMode) {
+		if (hiWeight > 0.0) {
+			c += texelFetch(uSrc, clamp(at + uDir * uRadius, zero, uLimit), 0) * hiWeight;
+		}
+		if (loWeight > 0.0) {
+			c += texelFetch(uSrc, clamp(at - uDir * uRadius, zero, uLimit), 0) * loWeight;
+		}
 	}
 	passColor = c / sum;
 }

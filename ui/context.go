@@ -797,8 +797,16 @@ type state struct {
 	// in a frame before (keepInk): the layer of a frame holds lastInk, as
 	// far as a blur or a shadow inside it reached, the same however many
 	// times the frame paints.
+	// ink, lastInk and inkFrame track what the element painted into its layer.
 	ink, lastInk Rect
 	inkFrame     uint64
+	// blurPad is the monotonically non-decreasing, quantized blur margin
+	// held while effectiveBlur() > 0 to avoid resizing the layer canvas
+	// every frame during a blur animation; reset to 0 when blur returns to 0.
+	blurPad float32
+	// childReposedFrame is the latest rt.paintFrames on which a descendant
+	// moved its pose (repose), letting keptLayer skip redrawing otherwise.
+	childReposedFrame uint64
 	// webView is the web view the element shows (WebView).
 	webView NativeWebView
 

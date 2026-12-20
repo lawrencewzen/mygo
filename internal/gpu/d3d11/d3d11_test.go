@@ -400,6 +400,11 @@ func TestShaderBytecode(t *testing.T) {
 			t.Errorf("%s: not DXBC", s.entry)
 		}
 	}
+	if code, err := compile(blurSource, "blurps", "ps_4_0"); err != nil {
+		t.Fatal(err)
+	} else if len(code) < 4 || string(code[:4]) != "DXBC" {
+		t.Error("blur.hlsl blurps: not DXBC")
+	}
 }
 
 // TestComposed draws into a swap chain for DirectComposition, which shows
