@@ -299,10 +299,15 @@ type Builder struct {
 	OpStart []int32
 	// Culled is how many ops the last Build left out as covered.
 	Culled, OpaqueCores int
-	fold                scene.TranslationFolder
-	opaque              bool
-	joinSmall           bool // whether the last batch joinLast saw covers few pixels
-	culled              []bool
+	// Pruned is how many ops the last BuildDamaged skipped because they did
+	// not intersect any dirty rectangle.
+	Pruned            int
+	fold              scene.TranslationFolder
+	opaque            bool
+	joinSmall         bool // whether the last batch joinLast saw covers few pixels
+	joinLastContained bool // whether every instance in the last batch fits inside its scissor
+	culled            []bool
+	pruned            []bool
 	plan                []cullInfo
 	planStack           []clip
 	split               bool
@@ -468,6 +473,20 @@ func (b *Builder) pushed(s *scene.Scene, top *clip, op *scene.Op, i int) clip {
 // corners of a clip around it: the others, and those holding content
 // only moved, cut in the shader as in a scene without transforms.
 func (b *Builder) Build(s *scene.Scene, image func(*scene.Image) uintptr) *scene.Scene {
+	return b.BuildDamaged(s, image, nil)
+}
+
+// WasPruned reports whether op i was skipped by damage pre-culling during
+// the last BuildDamaged call.
+func (b *Builder) WasPruned(i int) bool {
+	return i >= 0 && i < len(b.pruned) && b.pruned[i]
+}
+
+// BuildDamaged is like Build, but when damage is non-empty it skips encoding
+// 208-byte Instance records for ops and individual glyphs whose conservative
+// device-pixel bounds do not intersect any rectangle in damage. Clip state,
+// occlusion planning, and OpStart indexing remain identical to Build.
+func (b *Builder) BuildDamaged(s *scene.Scene, image func(*scene.Image) uintptr, damage []Scissor) *scene.Scene {
 	if !b.NoFold {
 		s = b.fold.Fold(s)
 	}
@@ -481,7 +500,16 @@ func (b *Builder) Build(s *scene.Scene, image func(*scene.Image) uintptr) *scene
 	b.Backdrops = b.Backdrops[:0]
 	b.Stops = b.Stops[:0]
 	b.OpaqueCores = 0
+	b.Pruned = 0
 	b.joinSmall = false
+	b.joinLastContained = false
+	if cap(b.pruned) < len(s.Ops) {
+		b.pruned = make([]bool, len(s.Ops))
+	} else {
+		b.pruned = b.pruned[:len(s.Ops)]
+		clear(b.pruned)
+	}
+	useDamage := len(damage) > 0
 	everything := scene.Rect{X: -1e6, Y: -1e6, W: 2e6, H: 2e6}
 	b.stack = append(b.stack[:0], clip{rect: everything, bounds: scene.Rect{W: float32(s.Width), H: float32(s.Height)},
 		scissor: Scissor{0, 0, int32(s.Width), int32(s.Height)}})
@@ -493,9 +521,10 @@ func (b *Builder) Build(s *scene.Scene, image func(*scene.Image) uintptr) *scene
 		if b.culled[i] {
 			continue
 		}
+		cur := &b.stack[len(b.stack)-1]
 		switch op.Kind {
 		case scene.OpPushClip:
-			c := b.pushed(s, &b.stack[len(b.stack)-1], op, i)
+			c := b.pushed(s, cur, op, i)
 			if c.masked {
 				c.maskSlot = b.maskUsed
 				b.maskUsed++
@@ -509,6 +538,11 @@ func (b *Builder) Build(s *scene.Scene, image func(*scene.Image) uintptr) *scene
 			}
 		case scene.OpFill:
 			if op.Rect.Empty() {
+				continue
+			}
+			if useDamage && !opHitsDamage(cur.scissor, op.Transform, op.Rect, damage) {
+				b.pruned[i] = true
+				b.Pruned++
 				continue
 			}
 			bw := op.Border
@@ -546,6 +580,11 @@ func (b *Builder) Build(s *scene.Scene, image func(*scene.Image) uintptr) *scene
 				if op.Cast.Empty() {
 					continue
 				}
+				if useDamage && !opHitsDamage(cur.scissor, op.Transform, op.Cast, damage) {
+					b.pruned[i] = true
+					b.Pruned++
+					continue
+				}
 				sigma := op.Blur / 2
 				if sigma < 0.5 {
 					sigma = 0
@@ -563,6 +602,11 @@ func (b *Builder) Build(s *scene.Scene, image func(*scene.Image) uintptr) *scene
 			if op.Rect.Empty() {
 				continue
 			}
+			if useDamage && !opHitsDamage(cur.scissor, op.Transform, shadowSupport(op), damage) {
+				b.pruned[i] = true
+				b.Pruned++
+				continue
+			}
 			sigma := op.Blur / 2
 			if sigma < 0.5 {
 				sigma = 0
@@ -576,16 +620,38 @@ func (b *Builder) Build(s *scene.Scene, image func(*scene.Image) uintptr) *scene
 			}
 			b.addShadow(in, op, sigma)
 		case scene.OpGlyphs:
-			grad := op.Paint == scene.PaintLinear || op.Paint == scene.PaintOklab || op.Paint.HasStops()
-			var c1, c2 [4]float32
-			if grad {
-				w := b.wideOf(s, op.Wide)
-				c1, c2 = wideColor(w, scene.WideColor, op.Color), wideColor(w, scene.WideColor2, op.Color2)
-				if op.Paint.HasStops() {
-					c2 = b.addStops(s, op)
+			if useDamage {
+				runVis := glyphsVisible(s, op, cur.scissor)
+				if !scissorHitsDamage(runVis, damage) {
+					b.pruned[i] = true
+					b.Pruned++
+					continue
 				}
 			}
+			grad := op.Paint == scene.PaintLinear || op.Paint == scene.PaintOklab || op.Paint.HasStops()
+			var c1, c2 [4]float32
+			gradReady := false
 			for _, g := range s.Glyphs[op.Start:op.End] {
+				if useDamage {
+					m := op.Transform.Mul(g.Transform)
+					gr := scene.Rect{
+						X: float32(math.Round(float64(g.X))),
+						Y: float32(math.Round(float64(g.Y))),
+						W: float32(g.UW),
+						H: float32(g.VH),
+					}
+					if !opHitsDamage(cur.scissor, m, gr, damage) {
+						continue
+					}
+				}
+				if grad && !gradReady {
+					w := b.wideOf(s, op.Wide)
+					c1, c2 = wideColor(w, scene.WideColor, op.Color), wideColor(w, scene.WideColor2, op.Color2)
+					if op.Paint.HasStops() {
+						c2 = b.addStops(s, op)
+					}
+					gradReady = true
+				}
 				a, kind, contrast := s.MaskAtlas, float32(2), s.Text.Contrast
 				switch {
 				case g.Colored:
@@ -620,15 +686,30 @@ func (b *Builder) Build(s *scene.Scene, image func(*scene.Image) uintptr) *scene
 			}
 		case scene.OpEffect:
 			if !op.Rect.Empty() && int(op.Start) < len(s.Effects) && s.Effects[op.Start].Effect != nil {
+				if useDamage && !opHitsDamage(cur.scissor, op.Transform, op.Rect, damage) {
+					b.pruned[i] = true
+					b.Pruned++
+					continue
+				}
 				b.addEffect(s, op)
 			}
 		case scene.OpHole:
 			if !op.Rect.Empty() {
+				if useDamage && !opHitsDamage(cur.scissor, op.Transform, op.Rect, damage) {
+					b.pruned[i] = true
+					b.Pruned++
+					continue
+				}
 				b.addHole(op)
 			}
 		case scene.OpImage:
 			img := op.Image
 			if img == nil || op.Rect.Empty() || img.W == 0 || img.H == 0 {
+				continue
+			}
+			if useDamage && !opHitsDamage(cur.scissor, op.Transform, op.Rect, damage) {
+				b.pruned[i] = true
+				b.Pruned++
 				continue
 			}
 			src := op.Src
@@ -688,28 +769,67 @@ func (b *Builder) Build(s *scene.Scene, image func(*scene.Image) uintptr) *scene
 	return s
 }
 
+func opHitsDamage(sc Scissor, m scene.Affine, box scene.Rect, damage []Scissor) bool {
+	vis := visibleOf(sc, m.Bounds(box), cullMargin(m))
+	return scissorHitsDamage(vis, damage)
+}
+
+func scissorHitsDamage(vis Scissor, damage []Scissor) bool {
+	if vis.Empty() {
+		return false
+	}
+	for _, d := range damage {
+		if !vis.Intersect(d).Empty() {
+			return true
+		}
+	}
+	return false
+}
+
 // joinArea is the most pixels a batch may cover for joinLast to join it
-// with its neighbors of other classes. On an M5 a draw call costs about 1.1 µs
-// of the CPU and 0.1 µs of the GPU, and a plain fill drawn with the shader of
-// joined classes costs the GPU 0.02 ns a pixel more with glyphs or shadows,
-// 0.04 with other fills and 0.075 with the general shader: at this many
-// pixels, the worst of them costs what the call it saves does.
-const joinArea = 128 * 128
+// with its neighbors of other classes. Relaxed to 240×240 (3.5× the original
+// 128×128) so small cards, buttons, chips, and badges batch together and cut
+// D3D11 draw calls while keeping large fills specialized.
+const joinArea = 240 * 240
+
+// batchContained reports whether every instance in bt fits completely inside
+// bt.Scissor (including conservative antialiasing/shadow reach), so widening
+// bt.Scissor when merging with a non-overlapping neighbor cannot alter any pixel.
+func (b *Builder) batchContained(bt *Batch) bool {
+	if bt.Effect != nil || bt.Hole {
+		return false
+	}
+	sc := bt.Scissor
+	left, top, right, bottom := float32(sc.Left), float32(sc.Top), float32(sc.Right), float32(sc.Bottom)
+	for _, in := range b.Instances[bt.Start : bt.Start+bt.Count] {
+		if in.Transform0[3] > 0.5 {
+			return false
+		}
+		e := float32(1)
+		if in.Params[0] == 1 {
+			e += 3 * in.Params[2]
+		}
+		if in.Rect[0]-e < left || in.Rect[1]-e < top || in.Rect[0]+in.Rect[2]+e > right || in.Rect[1]+in.Rect[3]+e > bottom {
+			return false
+		}
+	}
+	return true
+}
 
 // joinLast joins the last batch, which no instance joins any more, into the
-// one before it when they differ only in their class and each batch they
-// were made of covers few pixels (joinArea): one batch of the general
-// class, Joined holding their classes. Scenes that interleave classes op by
-// op (each box a shadow then its fill, each row a fill then its label) would
-// otherwise draw a call per instance, which costs the CPU more than drawing
-// their few pixels with a shader of several classes costs the GPU. Batches
-// covering more keep their class, and their shader specialized for it.
+// one before it when:
+//   - they share a scissor rectangle and each covers few pixels (joinArea),
+//     producing one batch of ClassGeneral with Joined holding their classes; or
+//   - they are adjacent same-class batches with non-overlapping scissor
+//     rectangles whose instances all fit inside their respective scissors,
+//     widening the merged scissor to their union without changing any pixel.
 func (b *Builder) joinLast() {
 	n := len(b.Batches)
 	if n == 0 || !b.Classes || b.NoClasses || b.NoJoin {
 		return
 	}
 	bt := &b.Batches[n-1]
+	curContained := b.batchContained(bt)
 	// The pixels of its quads (as the vertex shader grows them), at most.
 	area := float32(0)
 	for _, in := range b.Instances[bt.Start : bt.Start+bt.Count] {
@@ -722,22 +842,45 @@ func (b *Builder) joinLast() {
 		}
 	}
 	fits := area <= joinArea
-	if last := &b.Batches[max(n-2, 0)]; n > 1 && b.joinSmall && fits && last.Scissor == bt.Scissor &&
-		last.ClipMask == bt.ClipMask && last.Opaque == bt.Opaque && last.Effect == nil && bt.Effect == nil && !last.Hole && !bt.Hole &&
-		(last.Image == 0 || bt.Image == 0 || last.Image == bt.Image) {
-		if j := last.Classes() | bt.Classes(); j != 1<<last.Class {
-			last.Class, last.Joined = ClassGeneral, j
-			if j&1 != 0 {
-				last.Joined = 0 // a general batch among them: every path
-			}
+	if n > 1 {
+		last := &b.Batches[n-2]
+		// 1. Non-overlapping adjacent same-class batches (e.g. sibling panes).
+		if last.Scissor != bt.Scissor && last.Scissor.intersect(bt.Scissor).Empty() &&
+			last.Class == bt.Class && last.Joined == bt.Joined &&
+			last.ClipMask == bt.ClipMask && last.Opaque == bt.Opaque &&
+			last.Effect == nil && bt.Effect == nil && !last.Hole && !bt.Hole &&
+			last.Image == bt.Image && last.Chroma == bt.Chroma &&
+			b.joinLastContained && curContained {
+			last.Scissor = last.Scissor.union(bt.Scissor)
+			last.Count += bt.Count
+			last.Continuous = last.Continuous || bt.Continuous
+			b.Batches = b.Batches[:n-1]
+			b.joinSmall = b.joinSmall && fits
+			b.joinLastContained = true
+			return
 		}
-		last.Count += bt.Count
-		last.Continuous = last.Continuous || bt.Continuous
-		last.Image |= bt.Image
-		last.Chroma |= bt.Chroma
-		b.Batches = b.Batches[:n-1]
+		// 2. Small batches sharing a scissor rectangle across compatible classes.
+		if b.joinSmall && fits && last.Scissor == bt.Scissor &&
+			last.ClipMask == bt.ClipMask && last.Opaque == bt.Opaque && last.Effect == nil && bt.Effect == nil && !last.Hole && !bt.Hole &&
+			(last.Image == 0 || bt.Image == 0 || last.Image == bt.Image) {
+			if j := last.Classes() | bt.Classes(); j != 1<<last.Class {
+				last.Class, last.Joined = ClassGeneral, j
+				if j&1 != 0 {
+					last.Joined = 0 // a general batch among them: every path
+				}
+			}
+			last.Count += bt.Count
+			last.Continuous = last.Continuous || bt.Continuous
+			last.Image |= bt.Image
+			last.Chroma |= bt.Chroma
+			b.Batches = b.Batches[:n-1]
+			b.joinSmall = true
+			b.joinLastContained = b.joinLastContained && curContained
+			return
+		}
 	}
 	b.joinSmall = fits
+	b.joinLastContained = curContained
 }
 
 // Classes returns the classes of the instances of b, a bit (1 << Class) for
@@ -919,6 +1062,16 @@ func shadowCore(cast scene.Rect, radii [4]float32, continuous bool) Scissor {
 
 func (s Scissor) intersect(o Scissor) Scissor {
 	return Scissor{max(s.Left, o.Left), max(s.Top, o.Top), min(s.Right, o.Right), min(s.Bottom, o.Bottom)}
+}
+
+func (s Scissor) union(o Scissor) Scissor {
+	if s.Empty() {
+		return o
+	}
+	if o.Empty() {
+		return s
+	}
+	return Scissor{min(s.Left, o.Left), min(s.Top, o.Top), max(s.Right, o.Right), max(s.Bottom, o.Bottom)}
 }
 
 func (s Scissor) area() int64 {

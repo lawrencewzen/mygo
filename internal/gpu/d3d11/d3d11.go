@@ -143,8 +143,9 @@ const (
 	bindShaderResource = 0x8
 	bindRenderTarget   = 0x20
 
-	cpuAccessWrite  = 0x10000
-	mapWriteDiscard = 4
+	cpuAccessWrite      = 0x10000
+	mapWriteDiscard     = 4
+	mapWriteNoOverwrite = 5
 
 	topologyTriangleStrip = 5
 )
@@ -276,6 +277,7 @@ type texture struct {
 type canvasTexture struct {
 	texture
 	b      gpu.Builder
+	dirty  canvasDirtyState
 	canvas weak.Pointer[scene.Image]
 }
 
@@ -374,16 +376,20 @@ type Renderer struct {
 	cbuf           uintptr
 	instBuf        uintptr
 	instCap        int
+	instOff        int // next write slot in the dynamic instance ring buffer
+	instBase       int // base instance slot bound for the current drawBuilt call
 
 	mask, color texture
 	images      map[uint64]*texture
 	video       videoState
 	frame       uint64
 	swept       uint64 // the frame of the last sweep
-	// canvases are the textures canvases are drawn into, and drawing the
-	// render target drawn into now: the back buffer's, or a canvas's.
-	canvases map[uint64]*canvasTexture
-	drawing  uintptr
+	// canvases are the textures canvases are drawn into, canvasScratch stages
+	// non-overlapping CopySubresourceRegion scroll-shift blits, and drawing is
+	// the render target drawn into now: the back buffer's, or a canvas's.
+	canvases      map[uint64]*canvasTexture
+	canvasScratch texture
+	drawing       uintptr
 
 	// The passes computing the backdrops of effects: their shaders and
 	// constants, grab, which holds the area of the frame read, and
@@ -852,7 +858,7 @@ func (r *Renderer) Release() {
 	r.blurCache.ReleaseAll(freeBlurTexture)
 	r.onPresent = nil
 	r.occluded = false
-	for _, t := range []*texture{&r.grab, &r.backdrop[0], &r.backdrop[1], &r.blurTmp[0], &r.blurTmp[1], &r.stops} {
+	for _, t := range []*texture{&r.grab, &r.backdrop[0], &r.backdrop[1], &r.blurTmp[0], &r.blurTmp[1], &r.stops, &r.canvasScratch} {
 		free(&t.rtv)
 		free(&t.srv)
 		free(&t.tex)
@@ -862,6 +868,7 @@ func (r *Renderer) Release() {
 	for _, p := range []*uintptr{&r.visual, &r.target, &r.dcomp, &r.rtv, &r.swapChain2, &r.swapChain, &r.instBuf, &r.cbuf, &r.passCB} {
 		free(p)
 	}
+	r.instCap, r.instOff, r.instBase = 0, 0, 0
 	r.dropDevice()
 }
 
@@ -1087,6 +1094,8 @@ func (r *Renderer) drawFrame(s *scene.Scene) (bool, error) {
 	}
 	var damage []image.Rectangle
 	known := false
+	var part *gpu.Part
+	r.redrew = redrewWhole
 	if r.ctx1 != 0 {
 		damage, known = r.diff.Diff(s)
 		known = known && r.held
@@ -1094,6 +1103,16 @@ func (r *Renderer) drawFrame(s *scene.Scene) (bool, error) {
 			// The swap chain shows the frame already.
 			r.redrew = redrewNothing
 			return false, nil
+		}
+		if known && r.part.Set(damage, s.Width, s.Height, func(d []image.Rectangle) []image.Rectangle { return r.diff.AddBackdrops(s, d) }) {
+			if len(r.part.Rects) == 0 {
+				// What changed is outside the frame: the swap chain shows
+				// it already.
+				r.redrew = redrewNothing
+				r.diff.Remember(s)
+				return false, nil
+			}
+			part, r.redrew = &r.part, redrewPart
 		}
 	}
 	if err := r.syncAtlas(&r.mask, s.MaskAtlas, formatR8Unorm); err != nil {
@@ -1106,24 +1125,22 @@ func (r *Renderer) drawFrame(s *scene.Scene) (bool, error) {
 		return false, err
 	}
 	r.drawing = r.rtv
-	built, err := r.buildScene(s, &r.b)
+	built, err := r.buildScenePart(s, &r.b, part)
 	if err != nil {
 		return false, err
 	}
-	var part *gpu.Part
-	r.redrew = redrewWhole
 	if r.ctx1 != 0 {
-		damage = r.pipelines.Damage(&r.b, r.batchKey, &r.diff, damage, known)
-		if known && r.part.Set(damage, s.Width, s.Height, func(d []image.Rectangle) []image.Rectangle { return r.diff.AddBackdrops(s, d) }) {
-			if len(r.part.Rects) == 0 {
-				// What changed is outside the frame: the swap chain shows
-				// it already.
-				r.redrew = redrewNothing
-				r.diff.Remember(s)
-				r.pipelines.Remember()
-				return false, nil
+		extra := r.pipelines.Damage(&r.b, r.batchKey, &r.diff, damage, known)
+		if part != nil && !rectsCoveredBy(extra, part.Rects, s.Width, s.Height) {
+			if r.part.Set(extra, s.Width, s.Height, func(d []image.Rectangle) []image.Rectangle { return r.diff.AddBackdrops(s, d) }) {
+				part, r.redrew = &r.part, redrewPart
+			} else {
+				part, r.redrew = nil, redrewWhole
 			}
-			part, r.redrew = &r.part, redrewPart
+			built, err = r.buildScenePart(s, &r.b, part)
+			if err != nil {
+				return false, err
+			}
 		}
 	}
 	r.held = false
@@ -1168,6 +1185,7 @@ func (r *Renderer) drawCanvas(c *scene.Image) error {
 	if t == nil {
 		t = &canvasTexture{canvas: weak.Make(c)}
 		t.b.Classes, t.b.NoClasses = r.b.Classes, r.b.NoClasses
+		t.dirty.init()
 		r.canvases[c.ID()] = t
 	}
 	t.lastFrame = r.frame // drawn or shown: the sweep keeps a transient canvas's texture
@@ -1179,27 +1197,94 @@ func (r *Renderer) drawCanvas(c *scene.Image) error {
 			return err
 		}
 		t.lastFrame = r.frame // newTarget clears the texture's state
+		t.dirty.reset()
 	}
 	cs := c.Scene
 	cs.Width, cs.Height = c.W, c.H
-	if err := r.drawScene(cs, &t.b, t.rtv); err != nil {
+	// Transient canvases are discarded once frames stop drawing them, so skip
+	// persistent Differ storage and draw them whole.
+	if c.Transient || r.ctx1 == 0 {
+		t.dirty.reset()
+		if err := r.drawScene(cs, &t.b, t.rtv); err != nil {
+			return err
+		}
+		t.ver = c.Version()
+		return nil
+	}
+	part, damage, known, skip := t.dirty.plan(cs, true)
+	if skip {
+		t.ver = c.Version()
+		return nil
+	}
+	built, err := r.buildScenePart(cs, &t.b, part)
+	if err != nil {
 		return err
 	}
+	extra := t.dirty.pipelines.Damage(&t.b, r.batchKey, &t.dirty.diff, damage, known)
+	if part != nil && !rectsCoveredBy(extra, part.Rects, cs.Width, cs.Height) {
+		if t.dirty.part.Set(extra, cs.Width, cs.Height, func(d []image.Rectangle) []image.Rectangle { return t.dirty.diff.AddBackdrops(cs, d) }) {
+			part = &t.dirty.part
+		} else {
+			part = nil
+		}
+		built, err = r.buildScenePart(cs, &t.b, part)
+		if err != nil {
+			return err
+		}
+	}
+	if err := r.drawBuilt(built, &t.b, t.rtv, part); err != nil {
+		return err
+	}
+	t.dirty.remember(cs)
 	t.ver = c.Version()
 	return nil
+}
+
+// ScrollCanvas shifts the pixels inside rect of a persistent canvas's GPU
+// texture vertically by dy device pixels using CopySubresourceRegion via a
+// reusable scratch texture (D3D11 forbids overlapping self-copies on the same
+// subresource). When ok is true, the caller can update c.Scene, call
+// c.Changed(), and the next drawCanvas will clear and redraw only the returned
+// exposed strip.
+func (r *Renderer) ScrollCanvas(c *scene.Image, rect image.Rectangle, dy int) (exposed image.Rectangle, ok bool) {
+	if c == nil || c.Transient || r.ctx1 == 0 {
+		return image.Rectangle{}, false
+	}
+	t := r.canvases[c.ID()]
+	if t == nil || t.tex == 0 || !t.dirty.held || t.w != c.W || t.h != c.H {
+		return image.Rectangle{}, false
+	}
+	src, dst, exp, valid := planCanvasScroll(image.Rect(0, 0, t.w, t.h), rect, dy)
+	if !valid {
+		return image.Rectangle{}, false
+	}
+	sw, sh := src.Dx(), src.Dy()
+	if r.canvasScratch.tex == 0 || r.canvasScratch.w < sw || r.canvasScratch.h < sh {
+		nw, nh := max(sw, r.canvasScratch.w), max(sh, r.canvasScratch.h)
+		if err := r.newTarget(&r.canvasScratch, nw, nh, false); err != nil {
+			return image.Rectangle{}, false
+		}
+	}
+	srcBox := box{Left: uint32(src.Min.X), Top: uint32(src.Min.Y), Right: uint32(src.Max.X), Bottom: uint32(src.Max.Y), Back: 1}
+	call(r.ctx, ctxCopySubresourceRegion, r.canvasScratch.tex, 0, 0, 0, 0, t.tex, 0, uintptr(unsafe.Pointer(&srcBox)))
+	stageBox := box{Left: 0, Top: 0, Right: uint32(sw), Bottom: uint32(sh), Back: 1}
+	call(r.ctx, ctxCopySubresourceRegion, t.tex, 0, uintptr(dst.Min.X), uintptr(dst.Min.Y), 0, r.canvasScratch.tex, 0, uintptr(unsafe.Pointer(&stageBox)))
+	t.dirty.recordScroll(exp)
+	return exp, true
 }
 
 func freeCanvas(t *canvasTexture) {
 	free(&t.rtv)
 	free(&t.srv)
 	free(&t.tex)
+	t.dirty.release()
 	t.b.Release()
 }
 
 // drawScene draws s into the render target rtv with b.
 func (r *Renderer) drawScene(s *scene.Scene, b *gpu.Builder, rtv uintptr) error {
 	r.drawing = rtv
-	built, err := r.buildScene(s, b)
+	built, err := r.buildScenePart(s, b, nil)
 	if err != nil {
 		return err
 	}
@@ -1209,8 +1294,18 @@ func (r *Renderer) drawScene(s *scene.Scene, b *gpu.Builder, rtv uintptr) error 
 // buildScene builds the instances of s with b, with the textures they
 // read, for the render target r.drawing, and returns the scene built.
 func (r *Renderer) buildScene(s *scene.Scene, b *gpu.Builder) (*scene.Scene, error) {
+	return r.buildScenePart(s, b, nil)
+}
+
+// buildScenePart builds the instances of s with b, pruning ops and glyphs
+// outside part.Rects when part is non-nil.
+func (r *Renderer) buildScenePart(s *scene.Scene, b *gpu.Builder, part *gpu.Part) (*scene.Scene, error) {
+	var damage []gpu.Scissor
+	if part != nil {
+		damage = part.Rects
+	}
 	b.BlurredImage, b.Chroma = r.blurImage, r.chromaView
-	s = b.Build(s, r.imageView)
+	s = b.BuildDamaged(s, r.imageView, damage)
 	b.BlurredImage, b.Chroma = nil, nil
 	if err := r.syncStops(b); err != nil {
 		return nil, err
@@ -1230,25 +1325,37 @@ func (r *Renderer) drawBuilt(s *scene.Scene, b *gpu.Builder, rtv uintptr, part *
 		return nil
 	}
 
-	// Upload the instances, growing the buffer as needed.
+	// Upload only the surviving instances into the dynamic ring buffer, using
+	// MAP_WRITE_NO_OVERWRITE when space remains so canvas draws and the main
+	// frame share a single buffer without stalling or discarding in-flight data.
 	if n := len(b.Instances); n > 0 {
 		if n > r.instCap {
 			free(&r.instBuf)
-			capacity := max(n*3/2, 1024)
+			capacity := max(n*3/2, 4096)
 			bd := bufferDesc{ByteWidth: uint32(capacity * gpu.InstanceSize), Usage: usageDynamic, BindFlags: bindVertexBuffer, CPUAccessFlags: cpuAccessWrite}
 			if hr := call(r.device, devCreateBuffer, uintptr(unsafe.Pointer(&bd)), 0, uintptr(unsafe.Pointer(&r.instBuf))); failed(hr) {
-				r.instCap = 0
+				r.instCap, r.instOff, r.instBase = 0, 0, 0
 				return fmt.Errorf("d3d11: cannot create the instance buffer: %#x", uint32(hr))
 			}
 			r.instCap = capacity
+			r.instOff = 0
+		}
+		mapMode := uintptr(mapWriteNoOverwrite)
+		if r.instOff == 0 || r.instOff+n > r.instCap {
+			mapMode = mapWriteDiscard
+			r.instOff = 0
 		}
 		var m mapped
-		if hr := call(r.ctx, ctxMap, r.instBuf, 0, mapWriteDiscard, 0, uintptr(unsafe.Pointer(&m))); failed(hr) {
+		if hr := call(r.ctx, ctxMap, r.instBuf, 0, mapMode, 0, uintptr(unsafe.Pointer(&m))); failed(hr) {
 			return fmt.Errorf("d3d11: cannot map the instance buffer: %#x", uint32(hr))
 		}
-		dst := unsafe.Slice((*gpu.Instance)(ptr(m.Data)), n)
+		dst := unsafe.Slice((*gpu.Instance)(unsafe.Add(ptr(m.Data), r.instOff*gpu.InstanceSize)), n)
 		copy(dst, b.Instances)
 		call(r.ctx, ctxUnmap, r.instBuf, 0)
+		r.instBase = r.instOff
+		r.instOff += n
+	} else {
+		r.instBase = 0
 	}
 	globals := [4]float32{float32(s.Width), float32(s.Height), 0, 0}
 	call(r.ctx, ctxUpdateSubresource, r.cbuf, 0, 0, uintptr(unsafe.Pointer(&globals[0])), 0, 0)
@@ -1491,7 +1598,7 @@ func (r *Renderer) bindState(s *scene.Scene, backdrop uintptr) {
 	call(ctx, ctxRSSetViewports, 1, uintptr(unsafe.Pointer(&vp)))
 	call(ctx, ctxOMSetBlendState, r.blend, 0, 0xffffffff)
 	call(ctx, ctxIASetInputLayout, r.layout)
-	stride, offset := uint32(gpu.InstanceSize), uint32(0)
+	stride, offset := uint32(gpu.InstanceSize), uint32(r.instBase*gpu.InstanceSize)
 	call(ctx, ctxIASetVertexBuffers, 0, 1, uintptr(unsafe.Pointer(&r.instBuf)), uintptr(unsafe.Pointer(&stride)), uintptr(unsafe.Pointer(&offset)))
 	call(ctx, ctxVSSetShader, r.vs, 0, 0)
 	call(ctx, ctxVSSetConstantBuffers, 0, 1, uintptr(unsafe.Pointer(&r.cbuf)))

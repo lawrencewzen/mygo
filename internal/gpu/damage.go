@@ -25,7 +25,7 @@ const maxAges = 4
 
 // maxRects is how many rectangles a part of a frame has at most, as
 // scene.Differ's damage: each batch meeting several draws once for each.
-const maxRects = 8
+const maxRects = 32
 
 // Ages keeps what changed in the frames of a window since each buffer of
 // its swap chain was drawn, by an identity of the buffer (the texture of a
@@ -275,8 +275,14 @@ func (p *Pipelines) Damage(b *Builder, pipe func(i int) uint64, d *scene.Differ,
 	}
 	bounds := d.Bounds()
 	for j, key := range p.keys {
-		if i, ok := d.Match(j); ok && i < len(p.last) && p.last[i] != key {
-			damage = append(damage, bounds[j])
+		if i, ok := d.Match(j); ok && i < len(p.last) {
+			if b.WasPruned(j) && key == 0 {
+				p.keys[j] = p.last[i]
+				continue
+			}
+			if p.last[i] != key {
+				damage = append(damage, bounds[j])
+			}
 		}
 	}
 	return damage

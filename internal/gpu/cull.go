@@ -20,9 +20,10 @@ import (
 // result is identical to drawing them; the rules that make it so are in
 // occluderOf and visibleOf.
 
-// cullOccluders is how many occluders the backward pass keeps. The largest
-// cover the most; a bound keeps the pass linear in the ops.
-const cullOccluders = 8
+// cullOccluders is how many occluders the backward pass keeps. 32 covers
+// 8-pane splits plus sidebar, inspector, and nested opaque panels without
+// evicting active occluders.
+const cullOccluders = 32
 
 // cullMargin returns how far, in pixels, the antialiased edge of an op with
 // the transform m reaches out of its rectangle: a pixel whose center is

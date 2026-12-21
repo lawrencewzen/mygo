@@ -57,6 +57,24 @@ type Differ struct {
 	// their starts and ends, n and m how many each has (see Match).
 	pre, suf, n, m int
 	diffed         bool
+	// hasRegions/hasRegions2 report whether the last/current scene contains
+	// balanced OpBeginRegion/OpEndRegion markers. regionMatch is true when
+	// Match should consult matches instead of pre/suf.
+	hasRegions, hasRegions2 bool
+	regionMatch             bool
+	matches                 []int
+	regionsPrev, regionsCur []regionSpan
+}
+
+// maxRects is the maximum number of disjoint damage rectangles kept before
+// merging the pair whose union adds the fewest pixels.
+const maxRects = 32
+
+type regionSpan struct {
+	id    uint64
+	rev   uint64
+	start int // index of OpBeginRegion
+	end   int // index of OpEndRegion (inclusive)
 }
 
 // atlasMark is the state of an atlas a scene drew from.
@@ -89,15 +107,21 @@ func (m *atlasMark) set(a *Atlas) {
 func (d *Differ) Invalidate() { d.valid, d.diffed = false, false }
 
 // Diff compares s with the last scene Remember kept, and returns the
-// rectangles where they differ, at most eight, apart from each other, or
+// rectangles where they differ, at most maxRects, apart from each other, or
 // false when everything may have: none is kept, s is of another size, or
 // starts with another color, or its atlases were reset. It finds where
 // each operation of s draws as it goes (Bounds). The rectangles are valid
 // until the next Diff.
+//
+// When both scenes contain balanced OpBeginRegion/OpEndRegion markers,
+// matching regions are diffed independently so concurrent changes in
+// non-adjacent regions never swallow unchanged regions between them.
 func (d *Differ) Diff(s *Scene) ([]image.Rectangle, bool) {
 	d.diffed = false
+	d.regionMatch = false
 	d.next = d.opBounds(s, d.next[:0])
 	d.pre, d.suf, d.n, d.m = 0, 0, 0, len(s.Ops)
+	d.regionsCur, d.hasRegions2 = parseTopRegions(s.Ops, 0, len(s.Ops), d.regionsCur[:0])
 	if !d.valid || s.Width != d.w || s.Height != d.h || s.Clear != d.clear || s.Text != d.text {
 		return nil, false
 	}
@@ -111,6 +135,29 @@ func (d *Differ) Diff(s *Scene) ([]image.Rectangle, bool) {
 	}
 	same := func(i, j int) bool { return d.same(i, s, j, maskRects, colorRects) }
 	n, m := len(d.ops), len(s.Ops)
+	d.damage = d.damage[:0]
+	frameArea := s.Width * s.Height
+	if d.hasRegions && d.hasRegions2 && (len(d.regionsPrev) > 0 || len(d.regionsCur) > 0) {
+		if cap(d.matches) < m {
+			d.matches = make([]int, m)
+		} else {
+			d.matches = d.matches[:m]
+		}
+		for j := range d.matches {
+			d.matches[j] = -1
+		}
+		allMatch, overflow := d.diffRegionRange(0, n, 0, m, d.regionsPrev, d.regionsCur, s, same, frameArea, 0)
+		d.n, d.m = n, m
+		d.diffed = true
+		d.regionMatch = true
+		if overflow {
+			return nil, false
+		}
+		if allMatch && n == m && len(d.damage) == 0 {
+			d.pre = n
+		}
+		return d.damage, true
+	}
 	pre := 0
 	for pre < n && pre < m && same(pre, pre) {
 		pre++
@@ -121,8 +168,6 @@ func (d *Differ) Diff(s *Scene) ([]image.Rectangle, bool) {
 	}
 	d.pre, d.suf, d.n, d.m = pre, suf, n, m
 	d.diffed = true
-	d.damage = d.damage[:0]
-	frameArea := s.Width * s.Height
 	if n == m {
 		many := n-pre-suf > 64
 		for k := pre; k < n-suf; k++ {
@@ -152,6 +197,224 @@ func (d *Differ) Diff(s *Scene) ([]image.Rectangle, bool) {
 	return d.damage, true
 }
 
+// parseTopRegions extracts balanced top-level OpBeginRegion..OpEndRegion spans
+// inside ops[start:end]. It returns ok=false if markers are unbalanced.
+func parseTopRegions(ops []Op, start, end int, out []regionSpan) ([]regionSpan, bool) {
+	depth := 0
+	var cur regionSpan
+	for i := start; i < end; i++ {
+		op := &ops[i]
+		switch op.Kind {
+		case OpBeginRegion:
+			if depth == 0 {
+				cur = regionSpan{id: op.RegionID, rev: op.RegionRev, start: i}
+			}
+			depth++
+		case OpEndRegion:
+			if depth == 0 {
+				return out, false
+			}
+			depth--
+			if depth == 0 {
+				cur.end = i
+				out = append(out, cur)
+			}
+		}
+	}
+	if depth != 0 {
+		return out, false
+	}
+	return out, true
+}
+
+// diffRegionRange compares prevOps[pStart:pEnd] against curOps[cStart:cEnd],
+// matching child regions by RegionID so non-adjacent region changes stay
+// isolated. It returns allIdentical (true when op indices and contents match
+// 1:1) and overflow (true when damage exceeded half the frame area).
+func (d *Differ) diffRegionRange(pStart, pEnd, cStart, cEnd int, pRegs, cRegs []regionSpan, s *Scene, same func(i, j int) bool, frameArea, depth int) (allIdentical, overflow bool) {
+	if len(pRegs) == 0 && len(cRegs) == 0 || depth >= 8 {
+		return d.diffFlatRange(pStart, pEnd, cStart, cEnd, same, frameArea)
+	}
+	allIdentical = (pEnd-pStart == cEnd-cStart)
+	// Fast path: match top-level region sequence 1:1 when counts and IDs align.
+	sameSeq := len(pRegs) == len(cRegs)
+	if sameSeq {
+		for k := range pRegs {
+			if pRegs[k].id != cRegs[k].id {
+				sameSeq = false
+				break
+			}
+		}
+	}
+	if sameSeq {
+		pPos, cPos := pStart, cStart
+		for k := range pRegs {
+			pr, cr := pRegs[k], cRegs[k]
+			// Gap before this region.
+			if pPos < pr.start || cPos < cr.start {
+				eq, ov := d.diffFlatRange(pPos, pr.start, cPos, cr.start, same, frameArea)
+				allIdentical = allIdentical && eq
+				if ov {
+					return false, true
+				}
+			}
+			// Region markers themselves draw nothing; record their match.
+			if cr.start < len(d.matches) {
+				d.matches[cr.start] = pr.start
+			}
+			if cr.end < len(d.matches) {
+				d.matches[cr.end] = pr.end
+			}
+			if d.ops[pr.start].RegionRev != s.Ops[cr.start].RegionRev {
+				allIdentical = false
+			}
+			var subP, subC []regionSpan
+			var okP, okC bool
+			if depth < 7 {
+				subP, okP = parseTopRegions(d.ops, pr.start+1, pr.end, nil)
+				subC, okC = parseTopRegions(s.Ops, cr.start+1, cr.end, nil)
+			}
+			var eq, ov bool
+			if okP && okC && (len(subP) > 0 || len(subC) > 0) {
+				eq, ov = d.diffRegionRange(pr.start+1, pr.end, cr.start+1, cr.end, subP, subC, s, same, frameArea, depth+1)
+			} else {
+				eq, ov = d.diffFlatRange(pr.start+1, pr.end, cr.start+1, cr.end, same, frameArea)
+			}
+			allIdentical = allIdentical && eq && (pr.start == cr.start && pr.end == cr.end)
+			if ov {
+				return false, true
+			}
+			pPos, cPos = pr.end+1, cr.end+1
+		}
+		// Trailing gap after the last region.
+		if pPos < pEnd || cPos < cEnd {
+			eq, ov := d.diffFlatRange(pPos, pEnd, cPos, cEnd, same, frameArea)
+			allIdentical = allIdentical && eq
+			if ov {
+				return false, true
+			}
+		}
+		return allIdentical, false
+	}
+
+	// General path: regions were added, removed, or reordered. Match by ID.
+	allIdentical = false
+	used := make([]bool, len(pRegs))
+	pByID := make(map[uint64]int, len(pRegs))
+	for i, pr := range pRegs {
+		if _, exists := pByID[pr.id]; !exists {
+			pByID[pr.id] = i
+		}
+	}
+	damageRange := func(bounds []image.Rectangle, start, end int) bool {
+		many := end-start > 64
+		for idx := start; idx < end; idx++ {
+			d.damage = addRect(d.damage, bounds[idx])
+			if many && frameArea > 0 && damagePixels(d.damage)*2 >= frameArea {
+				return true
+			}
+		}
+		return false
+	}
+	// Damage gap ops outside regions conservatively when region lists changed.
+	pPos := pStart
+	for _, pr := range pRegs {
+		if damageRange(d.bounds, pPos, pr.start) {
+			return false, true
+		}
+		pPos = pr.end + 1
+	}
+	if damageRange(d.bounds, pPos, pEnd) {
+		return false, true
+	}
+	cPos := cStart
+	for _, cr := range cRegs {
+		if damageRange(d.next, cPos, cr.start) {
+			return false, true
+		}
+		cPos = cr.end + 1
+		pi, ok := pByID[cr.id]
+		if !ok || used[pi] {
+			if damageRange(d.next, cr.start+1, cr.end) {
+				return false, true
+			}
+			continue
+		}
+		used[pi] = true
+		pr := pRegs[pi]
+		if cr.start < len(d.matches) {
+			d.matches[cr.start] = pr.start
+		}
+		if cr.end < len(d.matches) {
+			d.matches[cr.end] = pr.end
+		}
+		_, ov := d.diffFlatRange(pr.start+1, pr.end, cr.start+1, cr.end, same, frameArea)
+		if ov {
+			return false, true
+		}
+	}
+	if damageRange(d.next, cPos, cEnd) {
+		return false, true
+	}
+	for i, pr := range pRegs {
+		if !used[i] {
+			if damageRange(d.bounds, pr.start+1, pr.end) {
+				return false, true
+			}
+		}
+	}
+	return false, false
+}
+
+// diffFlatRange runs a prefix/suffix diff within prevOps[pStart:pEnd] and
+// curOps[cStart:cEnd], recording matches in d.matches and adding changed
+// bounds to d.damage.
+func (d *Differ) diffFlatRange(pStart, pEnd, cStart, cEnd int, same func(i, j int) bool, frameArea int) (allIdentical, overflow bool) {
+	pn, cm := pEnd-pStart, cEnd-cStart
+	pre := 0
+	for pre < pn && pre < cm && same(pStart+pre, cStart+pre) {
+		d.matches[cStart+pre] = pStart + pre
+		pre++
+	}
+	suf := 0
+	for suf < pn-pre && suf < cm-pre && same(pEnd-1-suf, cEnd-1-suf) {
+		d.matches[cEnd-1-suf] = pEnd - 1 - suf
+		suf++
+	}
+	if pn == cm {
+		if pre == pn {
+			return pStart == cStart, false
+		}
+		many := pn-pre-suf > 64
+		for k := pre; k < pn-suf; k++ {
+			pi, cj := pStart+k, cStart+k
+			d.matches[cj] = pi
+			if !same(pi, cj) {
+				d.damage = addRect(d.damage, d.bounds[pi])
+				d.damage = addRect(d.damage, d.next[cj])
+				if many && frameArea > 0 && damagePixels(d.damage)*2 >= frameArea {
+					return false, true
+				}
+			}
+		}
+		return false, false
+	}
+	many := (pn-pre-suf)+(cm-pre-suf) > 64
+	for i := pStart + pre; i < pEnd-suf; i++ {
+		d.damage = addRect(d.damage, d.bounds[i])
+		if many && frameArea > 0 && damagePixels(d.damage)*2 >= frameArea {
+			return false, true
+		}
+	}
+	for j := cStart + pre; j < cEnd-suf; j++ {
+		d.damage = addRect(d.damage, d.next[j])
+		if many && frameArea > 0 && damagePixels(d.damage)*2 >= frameArea {
+			return false, true
+		}
+	}
+	return false, false
+}
+
 func damagePixels(rs []image.Rectangle) int {
 	n := 0
 	for _, r := range rs {
@@ -169,6 +432,12 @@ func damagePixels(rs []image.Rectangle) int {
 // A renderer drawing an op that Match finds differently from the last
 // frame (with another pipeline, say) damages its bounds.
 func (d *Differ) Match(j int) (int, bool) {
+	if d.regionMatch {
+		if j >= 0 && j < len(d.matches) && d.matches[j] >= 0 {
+			return d.matches[j], true
+		}
+		return 0, false
+	}
 	switch {
 	case j < d.pre:
 		return j, true
@@ -351,26 +620,40 @@ func (d *Differ) sameGlyphs(ga []Glyph, s *Scene, gb []Glyph, maskRects, colorRe
 	return true
 }
 
-// addRect adds a rectangle to damage, merged with one it touches.
+// addRect adds a rectangle to damage, merged with one it touches. Past
+// maxRects, it merges the two rectangles whose union grows by the fewest
+// pixels rather than collapsing all rectangles into one bounding box.
 func addRect(damage []image.Rectangle, b image.Rectangle) []image.Rectangle {
 	if b.Empty() {
 		return damage
 	}
-	for i, d := range damage {
-		if d.Inset(-8).Overlaps(b) {
-			damage[i] = d.Union(b)
-			return damage
+	for i := 0; i < len(damage); {
+		if damage[i].Inset(-8).Overlaps(b) {
+			b = b.Union(damage[i])
+			damage = slices.Delete(damage, i, i+1)
+			i = 0
+			continue
 		}
+		i++
 	}
 	damage = append(damage, b)
-	if len(damage) > 8 {
-		u := damage[0]
-		for _, d := range damage[1:] {
-			u = u.Union(d)
-		}
-		damage = append(damage[:0], u)
+	if len(damage) <= maxRects {
+		return damage
 	}
-	return damage
+	bi, bj, best := 0, 1, -1
+	for i := range damage {
+		for j := i + 1; j < len(damage); j++ {
+			u := damage[i].Union(damage[j])
+			grows := u.Dx()*u.Dy() - damage[i].Dx()*damage[i].Dy() - damage[j].Dx()*damage[j].Dy()
+			if best < 0 || grows < best {
+				bi, bj, best = i, j, grows
+			}
+		}
+	}
+	u := damage[bi].Union(damage[bj])
+	damage = slices.Delete(damage, bj, bj+1)
+	damage = slices.Delete(damage, bi, bi+1)
+	return addRect(damage, u)
 }
 
 // opBounds appends where each operation of s draws, within the clips
@@ -550,6 +833,8 @@ func (d *Differ) Remember(s *Scene) {
 	}
 	d.bounds, d.next = d.next, d.bounds
 	d.encloses, d.encloses2 = d.encloses2, d.encloses
+	d.regionsPrev, d.regionsCur = d.regionsCur, d.regionsPrev
+	d.hasRegions = d.hasRegions2
 	d.mask.set(s.MaskAtlas)
 	d.color.set(s.ColorAtlas)
 }

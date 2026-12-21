@@ -108,6 +108,14 @@ const (
 	// full Opacity, what the ops before it painted fades by Opacity
 	// instead, so what shows through blends over it.
 	OpHole
+	// OpBeginRegion marks the start of a logically independent region (such
+	// as a pane or panel), identified by RegionID and versioned by
+	// RegionRev. Differ compares matching regions independently so changes in
+	// non-adjacent regions do not swallow unchanged regions between them.
+	// Renderers ignore region markers.
+	OpBeginRegion
+	// OpEndRegion closes the matching OpBeginRegion.
+	OpEndRegion
 )
 
 // Op is one drawing operation. Which fields matter depends on Kind.
@@ -176,6 +184,20 @@ type Op struct {
 	Pixelated bool
 	// Opacity multiplies the op's colors; 0 means 1.
 	Opacity float32
+
+	// RegionID identifies a region started by OpBeginRegion; RegionRev is
+	// its optional monotonic revision number.
+	RegionID, RegionRev uint64
+}
+
+// BeginRegionOp returns an OpBeginRegion marker for region id at revision rev.
+func BeginRegionOp(id, rev uint64) Op {
+	return Op{Kind: OpBeginRegion, RegionID: id, RegionRev: rev}
+}
+
+// EndRegionOp returns an OpEndRegion marker.
+func EndRegionOp() Op {
+	return Op{Kind: OpEndRegion}
 }
 
 // Paint is what fills an OpFill besides plain Color, or the masks of an
@@ -427,6 +449,16 @@ func (s *Scene) eachShown(fn func(*Image)) {
 			}
 		}
 	}
+}
+
+// BeginRegion appends an OpBeginRegion marker to s.
+func (s *Scene) BeginRegion(id, rev uint64) {
+	s.Ops = append(s.Ops, BeginRegionOp(id, rev))
+}
+
+// EndRegion appends an OpEndRegion marker to s.
+func (s *Scene) EndRegion() {
+	s.Ops = append(s.Ops, EndRegionOp())
 }
 
 // Reset empties the scene for another frame, keeping its storage.
