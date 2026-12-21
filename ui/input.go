@@ -31,18 +31,20 @@ func (rt *engine) event(ev platform.SurfaceEvent) (taken bool) {
 		}
 		return false
 	}
+	var trackMoveRedraw bool
+	var prevCursor Cursor
 	switch ev.Kind {
 	case platform.SurfaceFrame:
 	case platform.PointerMove, platform.PointerLeave:
-		// The frame a drawing that moves asks for builds anew, but a
-		// hover asking for one only painting (askLook) stands, and an
-		// active AnimationFrame loop (repainting) stays intact on a
-		// no-op pointer move: what else a move changes asks for a frame
-		// built anew itself (setHover, deliver, PointerPosition, a press
-		// dragging), and the modifier keys it brings changing builds one
-		// too.
-		if !rt.repainting || !rt.onlyScrollbarRepaint() || rt.pressed != nil || rt.scrollDrag.st != nil {
+		// Keep an active AnimationFrame/AnimationFrameRate repaint loop intact
+		// on a no-op pointer move. Only clear rt.redraw if cursor, pressed
+		// state, scroll drag, hover-reading elements (handled by setHover),
+		// pointer-tracking elements, or modifiers actually change.
+		if !rt.repainting || rt.pressed != nil || rt.scrollDrag.st != nil {
 			rt.redraw = false
+		} else {
+			trackMoveRedraw = true
+			prevCursor = rt.cursor
 		}
 		if Modifiers(ev.Mods) != rt.mods {
 			rt.buildNext()
@@ -211,6 +213,53 @@ func (rt *engine) event(ev platform.SurfaceEvent) (taken bool) {
 	case platform.AccessAction:
 		rt.accessAction(ev)
 	}
+	if trackMoveRedraw {
+		if rt.pressed != nil || rt.scrollDrag.st != nil || rt.cursor != prevCursor {
+			rt.redraw = false
+		}
+	}
+	if len(rt.retainedLayers) > 0 {
+		switch ev.Kind {
+		case platform.PointerDown, platform.PointerUp, platform.PointerCancel, platform.WebViewPress:
+			if rt.pressed != nil {
+				rt.dirtyRetainedLayer(rt.pressed.id)
+			}
+			if rt.lastPress.id != 0 {
+				rt.dirtyRetainedLayer(rt.lastPress.id)
+			}
+			if rt.lastPress.prev != 0 {
+				rt.dirtyRetainedLayer(rt.lastPress.prev)
+			}
+			if len(rt.hover) > 0 {
+				rt.dirtyRetainedLayer(rt.hover[0])
+			}
+		case platform.PointerMove:
+			if rt.pressed != nil {
+				rt.dirtyRetainedLayer(rt.pressed.id)
+			}
+			if rt.scrollDrag.st != nil {
+				rt.dirtyRetainedLayer(rt.scrollDrag.st.id)
+			}
+		case platform.PointerScroll, platform.PointerZoom:
+			for _, id := range rt.hover {
+				rt.dirtyRetainedLayer(id)
+			}
+			for _, id := range rt.scrolledIDs {
+				rt.dirtyRetainedLayer(id)
+			}
+		case platform.KeyPressed, platform.KeyReleased, platform.RawKeyPressed, platform.RawKeyReleased,
+			platform.TextInput, platform.TextComposition, platform.SurfaceCommand:
+			if rt.focused != 0 {
+				rt.dirtyRetainedLayer(rt.focused)
+			}
+		case platform.SurfaceFocus, platform.SurfaceBlur:
+			if rt.focused != 0 {
+				rt.dirtyRetainedLayer(rt.focused)
+			}
+		case platform.FileDrop, platform.DataDrop, platform.AccessAction:
+			rt.dirtyAllRetainedLayers()
+		}
+	}
 	if ev.Kind != platform.SurfaceFrame {
 		// A press or Tab may have moved the focus: tell the host now, not
 		// after the next frame, or the text of keys typed before it would
@@ -226,10 +275,21 @@ func (rt *engine) hitChain(x, y float32) []uint64 { return rt.appendHitChain(nil
 
 // appendHitChain appends hitChain(x, y) to chain.
 func (rt *engine) appendHitChain(chain []uint64, x, y float32) []uint64 {
+	hasLayers := len(rt.retainedLayers) > 0
 	for i := len(rt.hits) - 1; i >= 0; i-- {
 		h := &rt.hits[i]
 		if !rt.contains(h.st, h.r, x, y) {
 			continue
+		}
+		if hasLayers {
+			if entry := rt.retainedLayers[h.st.id]; entry != nil && entry.active {
+				if c, ok := rt.hitRetained(entry, x, y, chain); ok {
+					return c
+				}
+				if h.flags&flagPassThrough != 0 {
+					continue
+				}
+			}
 		}
 		for s := h.st; s != nil; s = rt.states[s.parent] {
 			chain = append(chain, s.id)
@@ -260,6 +320,9 @@ func (rt *engine) setHover(chain []uint64) bool {
 	// Only elements that look at their hover need a frame, and those
 	// that do as they paint alone one that paints.
 	build, look := rt.hoverNeeds(rt.hover, chain)
+	if len(rt.retainedLayers) > 0 {
+		rt.dirtyRetainedForHover(rt.hover, chain)
+	}
 	rt.hover = chain
 	switch {
 	case build:
@@ -537,6 +600,9 @@ func (rt *engine) pointerMove(x, y float32) {
 		}
 		for _, id := range rt.hover {
 			if s := rt.states[id]; s != nil && s.barsShown && rt.overScrollbar(id) != s.barHovered {
+				if len(rt.retainedLayers) > 0 {
+					rt.lookDirtyRetainedLayer(id)
+				}
 				rt.askLook()
 				break
 			}
@@ -546,9 +612,15 @@ func (rt *engine) pointerMove(x, y float32) {
 		// The element pressed takes the moves, else the one under the
 		// pointer.
 		if p := rt.pressed; p != nil && p.input != nil {
+			if len(rt.retainedLayers) > 0 {
+				rt.dirtyRetainedLayer(p.id)
+			}
 			rt.deliver(p, InputEvent{Kind: InputPointerMove, Button: rt.pressButton, Mods: rt.mods})
 		} else if p == nil {
 			if h := rt.handler(rt.hover); h != nil {
+				if len(rt.retainedLayers) > 0 {
+					rt.dirtyRetainedLayer(h.id)
+				}
 				rt.deliver(h, InputEvent{Kind: InputPointerMove, Button: -1, Mods: rt.mods})
 			}
 		}
@@ -556,6 +628,9 @@ func (rt *engine) pointerMove(x, y float32) {
 	if moved {
 		for _, id := range rt.hover {
 			if s := rt.states[id]; s != nil && s.flags&flagTrackPointer != 0 {
+				if len(rt.retainedLayers) > 0 {
+					rt.dirtyRetainedLayer(id)
+				}
 				rt.requestFrame()
 				break
 			}

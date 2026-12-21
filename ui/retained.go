@@ -1,0 +1,740 @@
+package ui
+
+import (
+	"slices"
+
+	"github.com/egoist/mygo/internal/scene"
+)
+
+// LayerSpec configures a retained subtree layer (RetainLayer).
+type LayerSpec struct {
+	// Rev is the caller's content revision. A non-zero Rev matching the
+	// previous frame (along with size, scale, theme, and text atlas
+	// generation) allows RetainLayer to reuse the retained subtree and
+	// offscreen GPU texture, skipping buildFn, layout, and paint.
+	Rev uint64
+	// W and H are explicit layer dimensions in DIPs. When both are > 0,
+	// the layer element is sized to W×H and acts as a strict relayout
+	// boundary.
+	W, H float32
+	// OpaqueBG, when A == 255, clears the offscreen canvas to OpaqueBG and
+	// paints with opaque=true so Windows ClearType subpixel antialiasing is
+	// preserved inside the layer.
+	OpaqueBG Color
+	// Hole enables pass-through mode for panels hosting native surfaces
+	// (such as WebView2 or WPS HWNDs). The layer still acts as a relayout
+	// boundary, but does not bake OpHole into an offscreen texture.
+	Hole bool
+}
+
+// retainedEntry holds the cross-frame cache for a single RetainLayer.
+type retainedEntry struct {
+	id     uint64
+	active bool // true when committed as a retained layer in the latest frame
+	valid  bool // true once at least one MISS frame has been painted
+	hit    bool // true when the current frame skipped buildFn/layout/paint
+
+	// Cache key captured on the last MISS frame.
+	rev        uint64
+	w, h       float32
+	scale      float32
+	opaqueBG   Color
+	theme      Theme
+	atlasGen   uint64
+	textGen    uint64
+	textParams scene.TextParams
+
+	// Geometry and cached offscreen canvas.
+	canvas     *Canvas
+	lastArea   Rect
+	lastX      float32
+	lastY      float32
+	ox, oy     float32 // world origin that entry.hits are relative to
+	hadAnim    bool
+	dirty      bool
+	lookDirty  bool
+	dirtyFrame uint64
+
+	// Flags describing what the retained subtree contained on last MISS.
+	hasHole       bool
+	hasFocus      bool
+	hasSelectable bool
+	hasTextInput  bool
+
+	// Retained subtree metadata for HIT replay & pruning protection.
+	states      []*state
+	children    []*retainedEntry
+	hits        []hit
+	focusOrder  []uint64
+	focusScopes []focusScope
+	labels      []labelNode
+
+	// Slice markers used during commitElement on MISS.
+	hitStart   int
+	focusStart int
+	labelStart int
+	webStart   int
+	glassStart int
+
+	// Pre-bound layerKeeper values so assigning e.cache allocates 0 bytes.
+	hitKeeper  retainedKeeper
+	missKeeper retainedKeeper
+}
+
+// retainedKeeper implements layerKeeper for a RetainLayer node.
+type retainedKeeper struct {
+	entry *retainedEntry
+	hit   bool
+}
+
+func (rk *retainedKeeper) area(e *node) Rect {
+	if rk.hit && rk.entry != nil && rk.entry.valid {
+		a := rk.entry.lastArea
+		dx := e.x - rk.entry.lastX
+		dy := e.y - rk.entry.lastY
+		return Rect{a.X + dx, a.Y + dy, a.W, a.H}
+	}
+	a := keptLayer{}.area(e)
+	if rk.entry != nil {
+		rk.entry.lastArea = a
+	}
+	return a
+}
+
+func (rk *retainedKeeper) draw(cv *Canvas, p *Painter, scale float32, w, h int, ox, oy float32, view Rect, fn func(cp *Painter)) bool {
+	entry := rk.entry
+	if rk.hit && entry != nil && entry.valid && entry.canvas == cv && cv.cache != nil && cv.cache.painted {
+		// Cache hit: skip cv.paint, scene diff, and GPU re-upload; the caller
+		// emits a single OpImage quad referencing the existing canvas texture.
+		return true
+	}
+	// On MISS we force a fresh canvas paint (hasVer=false) so an input/hover
+	// dirtying with unchanged Rev still updates the offscreen texture.
+	kl := keptLayer{opaqueBG: entry.opaqueBG}
+	kl.draw(cv, p, scale, w, h, ox, oy, view, fn)
+	if entry != nil {
+		entry.canvas = cv
+		entry.hadAnim = cv.cache != nil && cv.cache.hadAnim
+		if p.owner != nil {
+			entry.lastX, entry.lastY = p.owner.x, p.owner.y
+		}
+		entry.valid = cv.cache != nil && cv.cache.painted
+	}
+	return false
+}
+
+// RetainLayer builds or reuses a retained subtree layer identified by key.
+// On a cache hit (matching Rev, W, H, scale, theme, text generation, and atlas
+// generation with no pending input/animation targeting the layer), buildFn,
+// layout, and paint are all skipped and a single OpImage quad referencing the
+// existing offscreen GPU texture is emitted.
+func RetainLayer(c *Context, key any, spec LayerSpec, buildFn func(c *Context)) Element {
+	raw := c.build()
+	if raw == nil {
+		return Element{}
+	}
+	if key != nil {
+		raw.nextKey, raw.keySet = key, true
+	}
+	e := coreBox(raw)
+	if spec.W > 0 {
+		e.Width(spec.W)
+	}
+	if spec.H > 0 {
+		e.Height(spec.H)
+	}
+	rt := raw.rt
+	e.RelayoutBoundary()
+	if spec.Hole {
+		// Pass-through mode: never bake OpHole into an offscreen texture.
+		if entry := rt.retainedLayers[e.id]; entry != nil {
+			entry.hasHole = true
+			entry.valid = false
+			entry.active = false
+		}
+		if buildFn != nil {
+			e.Children(func() { buildFn(c) })
+		}
+		return wrapElement(e)
+	}
+
+	entry := rt.ensureRetainedLayer(e.id)
+	entry.active = true
+	entry.hit = false
+	entry.opaqueBG = spec.OpaqueBG
+
+	// Can this frame skip buildFn, layout, and paint completely?
+	if rt.canHitRetainedLayer(entry, e, spec, raw.theme) {
+		entry.hit = true
+		e.cache = &entry.hitKeeper
+		rt.keepRetainedAlive(entry)
+		return wrapElement(e)
+	}
+
+	// Cache miss: clear dirty markers and rebuild the subtree.
+	entry.dirty = false
+	entry.lookDirty = false
+	entry.rev = spec.Rev
+	entry.w = spec.W
+	entry.h = spec.H
+	entry.scale = rt.painted[2]
+	entry.opaqueBG = spec.OpaqueBG
+	if raw.theme != nil {
+		entry.theme = *raw.theme
+	} else {
+		entry.theme = Theme{}
+	}
+	entry.atlasGen = rt.text.AtlasGen()
+	entry.textGen = rt.gen
+	entry.textParams = rt.text.TextParams()
+	e.cache = &entry.missKeeper
+
+	animBefore := rt.animating
+	if buildFn != nil {
+		e.Children(func() { buildFn(c) })
+	}
+	entry.hadAnim = !animBefore && rt.animating
+	return wrapElement(e)
+}
+
+// CacheOpaque is like Cache, but clears the offscreen layer to bg (when
+// bg.A == 255) and paints with opaque=true so subpixel (ClearType) text
+// antialiasing is preserved inside the cached texture.
+func (e Element) CacheOpaque(bg Color) Element {
+	if n := e.lookup(); n != nil {
+		n.CacheOpaque(bg)
+	}
+	return e
+}
+
+// CacheOpaqueVersion combines CacheOpaque with CacheVersion.
+func (e Element) CacheOpaqueVersion(ver uint64, bg Color) Element {
+	if n := e.lookup(); n != nil {
+		n.CacheOpaqueVersion(ver, bg)
+	}
+	return e
+}
+
+// RelayoutBoundary marks e as a strict relayout boundary. When e has explicit
+// fixed size (Width/Height in DIPs or percent), volatility inside e (such as
+// a List or text input) stops at e and does not invalidate e's parent or
+// siblings in the layout cache.
+func (e Element) RelayoutBoundary() Element {
+	if n := e.lookup(); n != nil {
+		n.RelayoutBoundary()
+	}
+	return e
+}
+
+// RelayoutBoundary marks the node as a strict relayout boundary.
+func (e *node) RelayoutBoundary() *node {
+	if e != nil && e.c != nil && e.c.rt != nil {
+		rt := e.c.rt
+		if rt.relayoutBounds == nil {
+			rt.relayoutBounds = make(map[uint64]bool)
+		}
+		rt.relayoutBounds[e.id] = true
+	}
+	return e
+}
+
+func (rt *engine) isRelayoutBoundary(id uint64) bool {
+	return len(rt.relayoutBounds) > 0 && rt.relayoutBounds[id]
+}
+
+// isStrictRelayoutBoundary reports whether e is a relayout boundary whose
+// outer dimensions cannot depend on its children's intrinsic measurements.
+func (e *node) isStrictRelayoutBoundary() bool {
+	if !e.c.rt.isRelayoutBoundary(e.id) {
+		return false
+	}
+	wFixed := e.width.u == unitPx || e.width.u == unitPercent
+	hFixed := e.height.u == unitPx || e.height.u == unitPercent
+	return wFixed && hFixed
+}
+
+func (rt *engine) ensureRetainedLayer(id uint64) *retainedEntry {
+	if rt.retainedLayers == nil {
+		rt.retainedLayers = make(map[uint64]*retainedEntry)
+	}
+	entry := rt.retainedLayers[id]
+	if entry == nil {
+		entry = &retainedEntry{id: id}
+		entry.hitKeeper = retainedKeeper{entry: entry, hit: true}
+		entry.missKeeper = retainedKeeper{entry: entry, hit: false}
+		rt.retainedLayers[id] = entry
+	}
+	return entry
+}
+
+func (rt *engine) canHitRetainedLayer(entry *retainedEntry, e *node, spec LayerSpec, th *Theme) bool {
+	if spec.Rev == 0 || spec.W <= 0 || spec.H <= 0 {
+		return false
+	}
+	if !entry.valid || entry.hasHole || entry.hadAnim || entry.dirty || entry.lookDirty {
+		return false
+	}
+	if entry.dirtyFrame >= rt.frame {
+		return false
+	}
+	if entry.rev != spec.Rev || entry.w != spec.W || entry.h != spec.H || entry.opaqueBG != spec.OpaqueBG {
+		return false
+	}
+	if rt.painted[2] <= 0 || entry.scale != rt.painted[2] {
+		return false
+	}
+	if entry.atlasGen != rt.text.AtlasGen() || entry.textGen != rt.gen || entry.textParams != rt.text.TextParams() {
+		return false
+	}
+	if th != nil && entry.theme != *th {
+		return false
+	}
+	if entry.canvas == nil || entry.canvas != e.st.effectLayer || entry.canvas.cache == nil {
+		return false
+	}
+	cc := entry.canvas.cache
+	if !cc.painted || cc.hadAnim || cc.w <= 0 || cc.h <= 0 {
+		return false
+	}
+	// Global modes requiring live subtrees.
+	if rt.insp.open || rt.drag != nil || rt.incoming != nil || len(rt.exits) > 0 {
+		return false
+	}
+	// Active text selection inside a layer with selectable text requires live nodes.
+	if entry.hasSelectable && (rt.selection.dragging || rt.selection.scope != 0) {
+		return false
+	}
+	// Check whether any active pointer/scroll/focus interaction targets this layer.
+	if rt.layerHasPendingEvent(entry) {
+		return false
+	}
+	return true
+}
+
+// rectsIntersect reports whether a and b share positive area.
+func rectsIntersect(a, b Rect) bool {
+	return a.W > 0 && a.H > 0 && b.W > 0 && b.H > 0 &&
+		a.X < b.X+b.W && a.X+a.W > b.X && a.Y < b.Y+b.H && a.Y+a.H > b.Y
+}
+
+// isNodeWithin reports whether n is ancestor or a descendant of ancestor.
+func isNodeWithin(n, ancestor *node) bool {
+	for cur := n; cur != nil; cur = cur.parent {
+		if cur == ancestor {
+			return true
+		}
+	}
+	return false
+}
+
+// scrollIntersectsNativeOrOverlay reports whether scrolling container e (with
+// visible/border rect scrollRect) overlaps or contains any active WebView,
+// native glass placement, or visible painted overlay element.
+func (rt *engine) scrollIntersectsNativeOrOverlay(e *node, scrollRect Rect) bool {
+	for i := range rt.webPlaces {
+		wp := &rt.webPlaces[i]
+		if wp.inert {
+			continue
+		}
+		if rectsIntersect(scrollRect, wp.clip) || isNodeWithin(wp.e, e) {
+			return true
+		}
+	}
+	for i := range rt.glassPlaces {
+		gp := &rt.glassPlaces[i]
+		gr := Rect{float32(gp.Clip.X), float32(gp.Clip.Y), float32(gp.Clip.W), float32(gp.Clip.H)}
+		if rectsIntersect(scrollRect, gr) {
+			return true
+		}
+	}
+	if ov := rt.c.overlay; ov != nil && nodePaintsInRect(ov, scrollRect) {
+		return true
+	}
+	return false
+}
+
+// nodePaintsInRect reports whether any visible descendant of n draws pixels
+// overlapping target.
+func nodePaintsInRect(n *node, target Rect) bool {
+	for ch := n.first; ch != nil; ch = ch.next {
+		if ch.hidden || ch.flags&flagInvisible != 0 {
+			continue
+		}
+		paints := ch.fill != fillColor || ch.bg.A > 0 || ch.hasBorder() || len(ch.shadows) > 0 ||
+			ch.kind != kindBox || ch.paintFn != nil || ch.paintAfterFn != nil ||
+			ch.webView != nil || ch.effect != nil || ch.blur > 0
+		if paints {
+			r := Rect{ch.ink[0], ch.ink[1], ch.ink[2] - ch.ink[0], ch.ink[3] - ch.ink[1]}
+			if !finite(r.W) || !finite(r.H) || r.W <= 0 || r.H <= 0 {
+				r = ch.visualRect(Rect{ch.x, ch.y, ch.w, ch.h})
+			}
+			if rectsIntersect(r, target) {
+				return true
+			}
+		}
+		if nodePaintsInRect(ch, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func (rt *engine) layerHasPendingEvent(entry *retainedEntry) bool {
+	if rt.pressed != nil && (rt.pressed.id == entry.id || rt.stateInLayer(rt.pressed.id, entry.id)) {
+		return true
+	}
+	if rt.scrollDrag.st != nil && (rt.scrollDrag.st.id == entry.id || rt.stateInLayer(rt.scrollDrag.st.id, entry.id)) {
+		return true
+	}
+	if len(rt.scrolledIDs) > 0 {
+		for _, id := range rt.scrolledIDs {
+			if id == entry.id || rt.stateInLayer(id, entry.id) {
+				return true
+			}
+		}
+	}
+	if len(rt.wheeling) > 0 {
+		for _, id := range rt.wheeling {
+			if id == entry.id || rt.stateInLayer(id, entry.id) {
+				return true
+			}
+		}
+	}
+	if entry.hasFocus && (len(rt.keys) > 0 || len(rt.retried) > 0) {
+		return true
+	}
+	if len(rt.keys) > 0 || len(rt.retried) > 0 {
+		for _, r := range rt.regs {
+			if r.id == entry.id || rt.stateInLayer(r.id, entry.id) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// stateInLayer reports whether id belongs to layerID (directly or via nested layers).
+func (rt *engine) stateInLayer(id, layerID uint64) bool {
+	if len(rt.stateLayer) == 0 {
+		return false
+	}
+	cur := id
+	for range 16 {
+		p := rt.stateLayer[cur]
+		if p == 0 {
+			return false
+		}
+		if p == layerID {
+			return true
+		}
+		cur = p
+	}
+	return false
+}
+
+// dirtyRetainedLayer marks the retained layer containing id (or id itself) dirty
+// for the current/next build pass.
+func (rt *engine) dirtyRetainedLayer(id uint64) {
+	if len(rt.retainedLayers) == 0 || id == 0 {
+		return
+	}
+	cur := id
+	for range 16 {
+		if entry := rt.retainedLayers[cur]; entry != nil {
+			entry.dirty = true
+			entry.dirtyFrame = rt.frame + 1
+		}
+		p := rt.stateLayer[cur]
+		if p == 0 || p == cur {
+			return
+		}
+		cur = p
+	}
+}
+
+// lookDirtyRetainedLayer marks the retained layer containing id (or id itself)
+// as needing a hover-look repaint on its next frame.
+func (rt *engine) lookDirtyRetainedLayer(id uint64) {
+	if len(rt.retainedLayers) == 0 || id == 0 {
+		return
+	}
+	cur := id
+	for range 16 {
+		if entry := rt.retainedLayers[cur]; entry != nil {
+			entry.lookDirty = true
+		}
+		p := rt.stateLayer[cur]
+		if p == 0 || p == cur {
+			return
+		}
+		cur = p
+	}
+}
+
+// dirtyAllRetainedLayers marks every retained layer dirty.
+func (rt *engine) dirtyAllRetainedLayers() {
+	for _, entry := range rt.retainedLayers {
+		entry.dirty = true
+		entry.dirtyFrame = rt.frame + 1
+	}
+}
+
+// keepRetainedAlive keeps every state inside a HIT retained layer marked as
+// seen in the current frame/pass so prune() does not collect them.
+func (rt *engine) keepRetainedAlive(entry *retainedEntry) {
+	for _, s := range entry.states {
+		if s == nil {
+			continue
+		}
+		if rt.states[s.id] == s && (s.seen != rt.frame || s.pass != rt.pass) {
+			s.seen = rt.frame
+			s.pass = rt.pass
+			rt.built = append(rt.built, s)
+			rt.nbuilt++
+		}
+	}
+	for _, ch := range entry.children {
+		if ch == nil {
+			continue
+		}
+		if s := rt.states[ch.id]; s != nil && (s.seen != rt.frame || s.pass != rt.pass) {
+			s.seen = rt.frame
+			s.pass = rt.pass
+			rt.built = append(rt.built, s)
+			rt.nbuilt++
+		}
+		rt.keepRetainedAlive(ch)
+	}
+}
+
+// dropRetainedLayer cleans up tracking records when a layer element is pruned.
+func (rt *engine) dropRetainedLayer(id uint64) {
+	if len(rt.relayoutBounds) > 0 {
+		delete(rt.relayoutBounds, id)
+	}
+	if len(rt.stateLayer) > 0 {
+		delete(rt.stateLayer, id)
+	}
+	if len(rt.retainedLayers) > 0 {
+		if entry := rt.retainedLayers[id]; entry != nil {
+			for _, s := range entry.states {
+				if s != nil {
+					delete(rt.stateLayer, s.id)
+				}
+			}
+			delete(rt.retainedLayers, id)
+		}
+	}
+}
+
+// beginCommitRetained prepares commit bookkeeping for a retained layer node.
+func (rt *engine) beginCommitRetained(e *node) (entry *retainedEntry, prev *retainedEntry) {
+	prev = rt.commitLayer
+	if len(rt.retainedLayers) == 0 {
+		return nil, prev
+	}
+	entry = rt.retainedLayers[e.id]
+	if entry == nil || !entry.active {
+		return nil, prev
+	}
+	if entry.hit {
+		// Replay focus order, labels, and shift geometry if the layer moved.
+		dx, dy := e.x-entry.lastX, e.y-entry.lastY
+		if dx != 0 || dy != 0 {
+			rt.shiftRetainedLayer(entry, dx, dy)
+		}
+		rt.focusOrder = append(rt.focusOrder, entry.focusOrder...)
+		rt.focusScopes = append(rt.focusScopes, entry.focusScopes...)
+		rt.labels = append(rt.labels, entry.labels...)
+		if prev != nil {
+			prev.children = append(prev.children, entry)
+			if rt.stateLayer == nil {
+				rt.stateLayer = make(map[uint64]uint64)
+			}
+			rt.stateLayer[entry.id] = prev.id
+		}
+		return entry, prev
+	}
+	entry.states = entry.states[:0]
+	entry.children = entry.children[:0]
+	entry.hits = entry.hits[:0]
+	entry.hasHole = false
+	entry.hasFocus = false
+	entry.hasSelectable = false
+	entry.hasTextInput = false
+	entry.hitStart = len(rt.hits)
+	entry.focusStart = len(rt.focusOrder)
+	entry.labelStart = len(rt.labels)
+	entry.webStart = len(rt.webPlaces)
+	entry.glassStart = len(rt.glassPlaces)
+	entry.ox, entry.oy = e.x, e.y
+	if prev != nil {
+		prev.children = append(prev.children, entry)
+		if rt.stateLayer == nil {
+			rt.stateLayer = make(map[uint64]uint64)
+		}
+		rt.stateLayer[entry.id] = prev.id
+	}
+	rt.commitLayer = entry
+	return entry, prev
+}
+
+// endCommitRetained finalizes retained-layer metadata after committing children.
+func (rt *engine) endCommitRetained(e *node, entry, prev *retainedEntry) {
+	rt.commitLayer = prev
+	if entry == nil || entry.hit {
+		return
+	}
+	if len(rt.webPlaces) > entry.webStart || len(rt.glassPlaces) > entry.glassStart {
+		entry.hasHole = true
+		entry.valid = false
+		e.cache = nil
+	}
+	// Capture focusOrder, focusScopes, labels delta.
+	entry.focusOrder = append(entry.focusOrder[:0], rt.focusOrder[entry.focusStart:]...)
+	entry.focusScopes = append(entry.focusScopes[:0], rt.focusScopes[entry.focusStart:]...)
+	entry.labels = append(entry.labels[:0], rt.labels[entry.labelStart:]...)
+
+	// Capture child hits in layer-local coordinates and collapse rt.hits to
+	// the single layer AABB entry already emitted for e (two-level hit test).
+	if len(rt.hits) > entry.hitStart {
+		childHits := rt.hits[entry.hitStart:]
+		if cap(entry.hits) < len(childHits) {
+			entry.hits = make([]hit, len(childHits))
+		} else {
+			entry.hits = entry.hits[:len(childHits)]
+		}
+		for i, h := range childHits {
+			h.r.X -= e.x
+			h.r.Y -= e.y
+			entry.hits[i] = h
+		}
+		clear(childHits)
+		rt.hits = rt.hits[:entry.hitStart]
+	}
+	// If the layer itself had flagPassThrough, keep a sentinel hit so children
+	// inside it remain reachable during two-level hit testing.
+	if e.flags&flagPassThrough != 0 && len(entry.hits) > 0 {
+		rt.hits = append(rt.hits, hit{st: e.st, r: Rect{e.x, e.y, e.w, e.h}, flags: e.flags})
+	}
+	entry.lastX, entry.lastY = e.x, e.y
+}
+
+func (rt *engine) shiftRetainedLayer(entry *retainedEntry, dx, dy float32) {
+	entry.lastX += dx
+	entry.lastY += dy
+	entry.ox += dx
+	entry.oy += dy
+	for _, s := range entry.states {
+		if s == nil {
+			continue
+		}
+		s.x += dx
+		s.y += dy
+		s.cx += dx
+		s.cy += dy
+		s.vx += dx
+		s.vy += dy
+		if s.world.Set {
+			s.world.X += dx
+			s.world.Y += dy
+		}
+		if s.clips {
+			s.clipRect.X += dx
+			s.clipRect.Y += dy
+		}
+		if s.selfClips {
+			s.selfClip.X += dx
+			s.selfClip.Y += dy
+		}
+	}
+	for i := range entry.labels {
+		entry.labels[i].r.X += dx
+		entry.labels[i].r.Y += dy
+	}
+	for _, ch := range entry.children {
+		if ch == nil {
+			continue
+		}
+		if s := rt.states[ch.id]; s != nil {
+			s.x += dx
+			s.y += dy
+			s.cx += dx
+			s.cy += dy
+			s.vx += dx
+			s.vy += dy
+			if s.world.Set {
+				s.world.X += dx
+				s.world.Y += dy
+			}
+			if s.clips {
+				s.clipRect.X += dx
+				s.clipRect.Y += dy
+			}
+			if s.selfClips {
+				s.selfClip.X += dx
+				s.selfClip.Y += dy
+			}
+		}
+		rt.shiftRetainedLayer(ch, dx, dy)
+	}
+}
+
+// hitRetained performs the second-level hit test inside a retained layer's
+// local hits[] slice after the coarse layer AABB matched.
+func (rt *engine) hitRetained(entry *retainedEntry, x, y float32, chain []uint64) ([]uint64, bool) {
+	lx, ly := x-entry.ox, y-entry.oy
+	for j := len(entry.hits) - 1; j >= 0; j-- {
+		lh := &entry.hits[j]
+		if !lh.st.world.Set && (lx < lh.r.X || ly < lh.r.Y || lx >= lh.r.X+lh.r.W || ly >= lh.r.Y+lh.r.H) {
+			continue
+		}
+		wr := Rect{lh.r.X + entry.ox, lh.r.Y + entry.oy, lh.r.W, lh.r.H}
+		if !rt.contains(lh.st, wr, x, y) {
+			continue
+		}
+		if len(rt.retainedLayers) > 0 {
+			if child := rt.retainedLayers[lh.st.id]; child != nil && child.active {
+				if c, ok := rt.hitRetained(child, x, y, chain); ok {
+					return c, true
+				}
+				if lh.flags&flagPassThrough != 0 {
+					continue
+				}
+			}
+		}
+		for s := lh.st; s != nil; s = rt.states[s.parent] {
+			chain = append(chain, s.id)
+			if s.parent == 0 {
+				break
+			}
+		}
+		return chain, true
+	}
+	return chain, false
+}
+
+// dirtyRetainedForHover marks retained layers whose hover-dependent elements
+// entered or left the hover chain.
+func (rt *engine) dirtyRetainedForHover(old, chain []uint64) {
+	if len(rt.retainedLayers) == 0 {
+		return
+	}
+	for _, ids := range [2][]uint64{old, chain} {
+		for _, id := range ids {
+			if slices.Contains(old, id) && slices.Contains(chain, id) {
+				continue
+			}
+			s := rt.states[id]
+			if s == nil {
+				continue
+			}
+			switch {
+			case s.hoverBuilt || s.tip || s.flags&flagHover != 0 && !s.hoverLook || s.trec != nil || s.flags&flagTrackPointer != 0:
+				rt.dirtyRetainedLayer(id)
+			case s.hoverLook || s.barHoverLook:
+				rt.lookDirtyRetainedLayer(id)
+			}
+		}
+	}
+}

@@ -7,10 +7,45 @@ import (
 	"runtime/metrics"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo/internal/pacing"
 )
+
+// FrameReport holds structured per-frame timing and allocation telemetry
+// delivered to a callback registered with OnFrameStats.
+type FrameReport struct {
+	Frame       uint64
+	Path        string
+	Passes      int
+	Total       time.Duration
+	Build       time.Duration
+	Layout      time.Duration
+	Paint       time.Duration
+	Present     time.Duration
+	Other       time.Duration
+	Allocs      uint64
+	AllocBytes  uint64
+	TextLayouts uint64
+	GCCycles    uint64
+	GCAssist    time.Duration
+}
+
+// frameStatsHook holds the optional callback registered by OnFrameStats.
+// Zero overhead and zero allocations when nil.
+var frameStatsHook atomic.Pointer[func(FrameReport)]
+
+// OnFrameStats registers a callback invoked with a FrameReport after each
+// frame. Passing nil clears the callback. When no callback is registered and
+// MYGO_FRAME_STATS is unset, frames do not measure stats or allocate.
+func OnFrameStats(fn func(FrameReport)) {
+	if fn == nil {
+		frameStatsHook.Store(nil)
+		return
+	}
+	frameStatsHook.Store(&fn)
+}
 
 // Frame statistics: with MYGO_FRAME_STATS set, the engine logs each frame
 // slower than a threshold, with how long each part took, which path drew
@@ -65,8 +100,9 @@ const (
 	stats
 )
 
-// frameStats measures a frame for MYGO_FRAME_STATS.
+// frameStats measures a frame for MYGO_FRAME_STATS and OnFrameStats.
 type frameStats struct {
+	logEnabled  bool
 	threshold   time.Duration
 	start, last time.Time
 	laps        [phases]time.Duration
@@ -85,7 +121,7 @@ type frameStats struct {
 const rateGap = 250 * time.Millisecond
 
 func newFrameStats(threshold time.Duration) *frameStats {
-	f := &frameStats{threshold: threshold}
+	f := &frameStats{logEnabled: true, threshold: threshold}
 	for i, name := range [stats]string{
 		"/gc/heap/allocs:objects",
 		"/gc/heap/tiny/allocs:objects",
@@ -134,17 +170,20 @@ func (f *frameStats) lap(phase int) {
 	f.last = now
 }
 
-// end logs the frame if it took longer than the threshold.
+// end logs the frame if MYGO_FRAME_STATS is enabled and it took longer than
+// the threshold, and invokes the OnFrameStats callback when registered.
 func (f *frameStats) end(rt *engine) {
 	if f == nil {
 		return
 	}
 	end := time.Now()
 	total := end.Sub(f.start)
-	if pacing.Uncapped {
+	if f.logEnabled && pacing.Uncapped {
 		f.rate(f.start, end)
 	}
-	if total < f.threshold {
+	hook := frameStatsHook.Load()
+	wantLog := f.logEnabled && total >= f.threshold
+	if hook == nil && !wantLog {
 		return
 	}
 	after := f.read()
@@ -152,7 +191,6 @@ func (f *frameStats) end(rt *engine) {
 	for i := range d {
 		d[i] = after[i] - f.before[i]
 	}
-	ms := func(t time.Duration) string { return strconv.FormatFloat(t.Seconds()*1000, 'f', 1, 64) }
 	other := total
 	for _, t := range f.laps {
 		other -= t
@@ -167,6 +205,30 @@ func (f *frameStats) end(rt *engine) {
 		// Its present waited for no refresh.
 		path += ", uncapped"
 	}
+	textLayouts := rt.text.LayoutsMade() - f.layouts
+	gcAssist := time.Duration(d[statAssist] * float64(time.Second))
+	if hook != nil {
+		(*hook)(FrameReport{
+			Frame:       rt.frame,
+			Path:        path,
+			Passes:      f.passes,
+			Total:       total,
+			Build:       f.laps[phaseBuild],
+			Layout:      f.laps[phaseLayout],
+			Paint:       f.laps[phasePaint],
+			Present:     f.laps[phasePresent],
+			Other:       other,
+			Allocs:      uint64(max(0, d[statObjects]+d[statTiny])),
+			AllocBytes:  uint64(max(0, d[statBytes])),
+			TextLayouts: textLayouts,
+			GCCycles:    uint64(max(0, d[statCycles])),
+			GCAssist:    gcAssist,
+		})
+	}
+	if !wantLog {
+		return
+	}
+	ms := func(t time.Duration) string { return strconv.FormatFloat(t.Seconds()*1000, 'f', 1, 64) }
 	passes := ""
 	switch {
 	case f.passes == 0:
@@ -176,11 +238,28 @@ func (f *frameStats) end(rt *engine) {
 	}
 	gc := "no GC"
 	if d[statCycles] > 0 || d[statAssist] > 0 {
-		gc = fmt.Sprintf("GC: %.0f cycles ended, %s ms of assists", d[statCycles], ms(time.Duration(d[statAssist]*float64(time.Second))))
+		gc = fmt.Sprintf("GC: %.0f cycles ended, %s ms of assists", d[statCycles], ms(gcAssist))
 	}
 	frameLog(fmt.Sprintf("mygo: frame %d took %s ms: build %s%s, layout %s, paint %s, present %s (%s), other %s; meanwhile the process made about %.0f allocations, %.1f KB, %d text layouts; %s",
 		rt.frame, ms(total), ms(f.laps[phaseBuild]), passes, ms(f.laps[phaseLayout]), ms(f.laps[phasePaint]), ms(f.laps[phasePresent]), path, ms(other),
-		d[statObjects]+d[statTiny], d[statBytes]/1024, rt.text.LayoutsMade()-f.layouts, gc))
+		d[statObjects]+d[statTiny], d[statBytes]/1024, textLayouts, gc))
+}
+
+// statsForFrame returns rt.stats, lazily enabling it without logging when an
+// OnFrameStats hook is registered and disabling it again once cleared.
+func (rt *engine) statsForFrame() *frameStats {
+	if rt.stats == nil {
+		if frameStatsHook.Load() != nil {
+			f := newFrameStats(0)
+			f.logEnabled = false
+			rt.stats = f
+		}
+		return rt.stats
+	}
+	if !rt.stats.logEnabled && frameStatsHook.Load() == nil {
+		rt.stats = nil
+	}
+	return rt.stats
 }
 
 // rate counts a frame that ran from start to end while frames are uncapped
