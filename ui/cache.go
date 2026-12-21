@@ -85,8 +85,11 @@ type keptLayer struct {
 
 func (kl keptLayer) opaqueLayer() bool { return kl.opaqueBG.A == 255 }
 
-func (keptLayer) area(e *node) Rect {
+func (kl keptLayer) area(e *node) Rect {
 	box := Rect{e.x, e.y, e.w, e.h}
+	if kl.opaqueBG.A == 255 {
+		return box
+	}
 	grown := func(r Rect, m float32) Rect { return Rect{r.X - m, r.Y - m, r.W + 2*m, r.H + 2*m} }
 	// As setInk: the shadows' margin, and as much again as a focus ring.
 	area := grown(box, e.shadowMargin()+4)
@@ -165,7 +168,7 @@ func paintCanvasOpaque(cv *Canvas, p *Painter, scale float32, w, h int, bg Color
 	s.MaskAtlas, s.ColorAtlas, s.Text = parent.MaskAtlas, parent.ColorAtlas, parent.Text
 	part := Rect{W: float32(w) / scale, H: float32(h) / scale}
 	var underBuf [1]opaqueBox
-	underBuf[0] = opaqueBox{r: part, opaque: true}
+	underBuf[0] = opaqueBox{r: everywhere, opaque: true}
 	cp := &Painter{
 		rt:      p.rt,
 		s:       s,

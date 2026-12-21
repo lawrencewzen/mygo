@@ -261,7 +261,7 @@ func (rt *engine) event(ev platform.SurfaceEvent) (taken bool) {
 			if rt.focused != 0 {
 				rt.dirtyRetainedLayer(rt.focused)
 			}
-		case platform.FileDragOver, platform.DataDragOver, platform.FileDrop, platform.DataDrop, platform.AccessAction:
+		case platform.FileDragOver, platform.FileDragLeave, platform.DataDragOver, platform.DataDragLeave, platform.FileDrop, platform.DataDrop, platform.AccessAction:
 			rt.dirtyAllRetainedLayers()
 		}
 	}

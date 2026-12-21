@@ -145,9 +145,10 @@ func (rk *retainedKeeper) draw(cv *Canvas, p *Painter, scale float32, w, h int, 
 			return true
 		}
 		// Dimensions or scale diverged (e.g. ancestor transform scaling):
-		// schedule a full rebuild next frame so the subtree paints crisply.
+		// schedule a full rebuild next frame (rt.requestFrame is ignored while
+		// rt.inFrame is true) so the subtree paints crisply.
 		p.rt.dirtyRetainedLayer(entry.id)
-		p.rt.requestFrame()
+		p.rt.animating = true
 		return true
 	}
 	// On MISS we force a fresh canvas paint (hasVer=false) so an input/hover
@@ -243,10 +244,13 @@ func RetainLayer(c *Context, key any, spec LayerSpec, buildFn func(c *Context)) 
 	e.cache = &entry.missKeeper
 
 	// Isolate build-time animation & timer flags for this layer, then merge back.
+	// Guard rt.wakeAt with rt.wakeMu since scheduleAt may run concurrently.
 	savedAnim := rt.animating
+	rt.wakeMu.Lock()
 	savedWake := rt.wakeAt
-	rt.animating = false
 	rt.wakeAt = time.Time{}
+	rt.wakeMu.Unlock()
+	rt.animating = false
 	regsBefore := len(rt.nextRegs)
 	actionsBefore := len(rt.actions)
 	keptBefore := len(rt.kept)
@@ -257,13 +261,15 @@ func RetainLayer(c *Context, key any, spec LayerSpec, buildFn func(c *Context)) 
 	}
 
 	buildAnim := rt.animating
+	rt.wakeMu.Lock()
 	layerWake := rt.wakeAt
-	rt.animating = savedAnim || buildAnim
 	if !savedWake.IsZero() && (layerWake.IsZero() || savedWake.Before(layerWake)) {
 		rt.wakeAt = savedWake
 	} else {
 		rt.wakeAt = layerWake
 	}
+	rt.wakeMu.Unlock()
+	rt.animating = savedAnim || buildAnim
 	entry.hadAnim = buildAnim
 	entry.wakeAt = layerWake
 	entry.hasOverlay = overlayChildCount(rt.c.overlay) > overlayBefore
@@ -716,16 +722,16 @@ func (rt *engine) beginCommitRetained(e *node, clip Rect) (entry *retainedEntry,
 		dx, dy := e.x-entry.lastX, e.y-entry.lastY
 		// If the layer acquired a non-translation transform or its parent clip
 		// changed (e.g. outer scroll brought clipped items into view), schedule
-		// a fresh rebuild next frame so world transforms and clip rects stay exact.
+		// a fresh rebuild next frame (rt.requestFrame is ignored in-frame).
 		if !isPureTranslation(e.world) || !isPureTranslation(entry.lastWorld) ||
 			(e.world != entry.lastWorld && (e.world.X-entry.lastWorld.X != dx || e.world.Y-entry.lastWorld.Y != dy)) {
 			entry.dirty = true
 			entry.dirtyFrame = rt.frame + 1
-			rt.requestFrame()
+			rt.animating = true
 		} else if curClip != entry.lastClip && (curClip.W != entry.lastClip.W || curClip.H != entry.lastClip.H || curClip.X-entry.lastClip.X != dx || curClip.Y-entry.lastClip.Y != dy) {
 			entry.dirty = true
 			entry.dirtyFrame = rt.frame + 1
-			rt.requestFrame()
+			rt.animating = true
 		}
 		if dx != 0 || dy != 0 {
 			rt.shiftRetainedLayer(entry, dx, dy)
@@ -789,6 +795,9 @@ func (rt *engine) endCommitRetained(e *node, entry, prev *retainedEntry) {
 		entry.hasHole = true
 		entry.valid = false
 		entry.activeFrame = 0
+		if prev != nil {
+			prev.hasHole = true
+		}
 		return
 	}
 	// Capture focusOrder, focusScopes, labels delta.
@@ -796,10 +805,22 @@ func (rt *engine) endCommitRetained(e *node, entry, prev *retainedEntry) {
 	entry.focusScopes = append(entry.focusScopes[:0], rt.focusScopes[entry.focusStart:]...)
 	entry.labels = append(entry.labels[:0], rt.labels[entry.labelStart:]...)
 
-	// Capture any focus group owned by this layer.
-	for _, id := range entry.focusOrder {
-		if info, ok := rt.groups[id]; ok {
-			entry.groups = append(entry.groups, groupEntry{id: id, info: info})
+	// Capture any focus group owned by this layer (group IDs live on focusScopes).
+	for _, sc := range entry.focusScopes {
+		if sc.group == 0 {
+			continue
+		}
+		if info, ok := rt.groups[sc.group]; ok {
+			dup := false
+			for _, existing := range entry.groups {
+				if existing.id == sc.group {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				entry.groups = append(entry.groups, groupEntry{id: sc.group, info: info})
+			}
 		}
 	}
 
