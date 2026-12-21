@@ -807,14 +807,22 @@ func (s *surface) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, bool
 		if s.layer != nil {
 			// The web views keep their place in DIPs, in other pixels after
 			// a change of DPI.
+			dirty := false
 			for _, v := range s.w.webViews {
-				v.placeEmbedded()
+				if v.embedState.canSkipHiddenPlace(v.shown, v.controller != 0) {
+					continue
+				}
+				if v.placeEmbedded() {
+					dirty = true
+				}
 			}
-			s.layer.commit()
+			if dirty {
+				s.layer.commit()
+			}
 		}
 		s.send(platform.SurfaceEvent{Kind: platform.SurfaceResize})
-		// Draw at once, so the content follows the window while it is
-		// resized.
+		// Draw at once, so the content follows the window and stays in sync
+		// with embedded WebViews during Win32's modal resize loop.
 		s.drawNow()
 		return 0, true
 	case wmPointerDown, wmPointerUpdate, wmPointerUp:

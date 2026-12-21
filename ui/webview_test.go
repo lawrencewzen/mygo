@@ -524,3 +524,114 @@ func TestNativeViewGone(t *testing.T) {
 		t.Fatal("a closed view came back")
 	}
 }
+
+type suspendTestWebView struct {
+	platform.WebView
+	suspends int
+	resumes  int
+}
+
+func (s *suspendTestWebView) Suspend() { s.suspends++ }
+func (s *suspendTestWebView) Resume()  { s.resumes++ }
+
+type countingWebViewHost struct {
+	host
+	native platform.WebView
+	calls  int
+}
+
+func (h *countingWebViewHost) placeWebViews(views []placedWebView) {
+	h.calls++
+	h.host.placeWebViews(views)
+}
+
+func (h *countingWebViewHost) platformWebView(v NativeWebView) platform.WebView {
+	return h.native
+}
+
+func TestWebViewSuspendResume(t *testing.T) {
+	// Safe no-ops for nil context / nil view / unsupported backend.
+	SuspendWebView(nil, nil)
+	ResumeWebView(nil, nil)
+
+	page := &testWebView{"page"}
+	tt := coreNewTester(func(c *context) {
+		coreWebView(c, page).Size(100, 100)
+	}, 200, 200)
+	pub := tt.rt.public
+
+	// Unsupported host web view is a harmless no-op.
+	SuspendWebView(pub, page)
+	ResumeWebView(pub, page)
+
+	// Host returning a webViewSuspender forwards Suspend and Resume.
+	fake := &suspendTestWebView{}
+	tt.rt.host = &countingWebViewHost{host: tt.h, native: fake}
+	SuspendWebView(pub, page)
+	ResumeWebView(pub, page)
+	if fake.suspends != 1 || fake.resumes != 1 {
+		t.Fatalf("suspends=%d resumes=%d, want 1, 1", fake.suspends, fake.resumes)
+	}
+}
+
+func TestWebViewPlaceSteadyStateSkip(t *testing.T) {
+	page := &testWebView{"page"}
+	show := true
+	w := float32(100)
+	tt := coreNewTester(func(c *context) {
+		if show {
+			coreWebView(c, page).Size(w, 80)
+		}
+	}, 300, 200)
+	ch := &countingWebViewHost{host: tt.h, native: &suspendTestWebView{}}
+	tt.rt.host = ch
+
+	// First frame on new host pushes placements once.
+	tt.rt.placeWebViews()
+	if ch.calls != 1 {
+		t.Fatalf("initial placeWebViews calls = %d, want 1", ch.calls)
+	}
+
+	// Steady-state identical frames skip host calls entirely.
+	tt.rt.placeWebViews()
+	tt.rt.placeWebViews()
+	if ch.calls != 1 {
+		t.Fatalf("steady-state placeWebViews calls = %d, want 1", ch.calls)
+	}
+
+	// Geometry change triggers a new host call.
+	w = 140
+	tt.Frame()
+	if ch.calls != 2 {
+		t.Fatalf("after resize placeWebViews calls = %d, want 2", ch.calls)
+	}
+
+	// Native handle becoming nil (destroyed) triggers a new host call even with identical geometry.
+	ch.native = nil
+	tt.rt.placeWebViews()
+	if ch.calls != 3 {
+		t.Fatalf("after native handle change placeWebViews calls = %d, want 3", ch.calls)
+	}
+
+	// Hiding triggers one final call, then stays at 0 calls while hidden.
+	show = false
+	tt.Frame()
+	if ch.calls != 4 {
+		t.Fatalf("after hide placeWebViews calls = %d, want 4", ch.calls)
+	}
+	tt.Frame()
+	if ch.calls != 4 {
+		t.Fatalf("while hidden placeWebViews calls = %d, want 4", ch.calls)
+	}
+
+	// Regression (P0-3): closing the engine clears webPlaceCache on the engine itself.
+	show = true
+	tt.Frame()
+	if len(tt.rt.webPlaceCache) != 1 {
+		t.Fatalf("expected 1 cached entry while shown, got %d", len(tt.rt.webPlaceCache))
+	}
+	tt.rt.close()
+	if tt.rt.webPlaceCache != nil {
+		t.Fatalf("expected webPlaceCache to be nil after close, got len=%d", len(tt.rt.webPlaceCache))
+	}
+}

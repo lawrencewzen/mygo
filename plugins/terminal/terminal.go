@@ -579,8 +579,10 @@ type Terminal struct {
 	held      bool
 	heldSince time.Time
 
-	draw     atomic.Pointer[func()] // asks for a frame of the view
-	done     chan struct{}
+	draw          atomic.Pointer[func()] // asks for a frame of the view
+	hidden        atomic.Bool            // SetVisible(false) suppresses redraws while keeping PTY writes flowing
+	pendingRedraw atomic.Bool            // a redraw was suppressed while hidden; flushed on SetVisible(true)
+	done          chan struct{}
 	doneOnce sync.Once
 	code     atomic.Int64
 
@@ -1383,8 +1385,48 @@ func (t *Terminal) renderHold(held bool) {
 	t.rmu.Unlock()
 }
 
-// redraw asks the view for a frame.
+// SetVisible controls whether terminal output and state changes request UI
+// frames via Invalidate. While hidden (visible == false), PTY output
+// continues to be parsed into the terminal buffer normally, but redraw
+// requests are coalesced into a pending flag instead of waking the UI.
+// Switching back to visible == true immediately triggers one redraw if any
+// output arrived while hidden. Safe to call from any goroutine.
+func (t *Terminal) SetVisible(visible bool) {
+	if t == nil {
+		return
+	}
+	if !visible {
+		t.hidden.Store(true)
+		return
+	}
+	t.hidden.Store(false)
+	if t.pendingRedraw.Swap(false) {
+		t.redrawNow()
+	}
+}
+
+// Visible reports whether terminal redraws are currently enabled (true by
+// default).
+func (t *Terminal) Visible() bool {
+	return t == nil || !t.hidden.Load()
+}
+
+// redraw asks the view for a frame, unless suppressed via SetVisible(false),
+// in which case the request is recorded for flushing on SetVisible(true).
 func (t *Terminal) redraw() {
+	if t.hidden.Load() {
+		t.pendingRedraw.Store(true)
+		// Recheck after storing pendingRedraw so a concurrent SetVisible(true)
+		// cannot miss this wakeup.
+		if !t.hidden.Load() && t.pendingRedraw.Swap(false) {
+			t.redrawNow()
+		}
+		return
+	}
+	t.redrawNow()
+}
+
+func (t *Terminal) redrawNow() {
 	if f := t.draw.Load(); f != nil {
 		(*f)()
 	}

@@ -187,11 +187,64 @@ func (b *Backend) Run() error {
 		if int32(r) <= 0 {
 			break
 		}
+		if !coalesceMouseMsg(&m) {
+			continue
+		}
 		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
 		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 	}
 	b.running = false
 	return nil
+}
+
+// coalesceMouseMsg collapses consecutive redundant WM_MOUSEMOVE,
+// WM_MOUSEWHEEL, or WM_MOUSEHWHEEL messages at the head of the thread queue
+// so high-polling-rate mice cannot starve the main thread. It peeks without
+// removing first and uses unfiltered pmRemove to preserve exact FIFO order
+// even if a cross-thread SendMessage re-enters during PeekMessageW.
+// Returns false if the caller should skip dispatching m (e.g. WM_QUIT was
+// re-posted after dispatching the accumulated message).
+func coalesceMouseMsg(m *msg) bool {
+	if !isCoalescableMouseMessage(m.Message) {
+		return true
+	}
+	cur := mouseMsgInfo{HWnd: m.HWnd, Message: m.Message, WParam: m.WParam, LParam: m.LParam, Time: m.Time}
+	var next msg
+	for range maxMouseCoalesce {
+		r, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&next)), 0, 0, 0, pmNoRemove)
+		if r == 0 || next.HWnd != cur.HWnd || next.Message != cur.Message {
+			break
+		}
+		if _, ok := coalesceMousePair(cur, mouseMsgInfo{HWnd: next.HWnd, Message: next.Message, WParam: next.WParam, LParam: next.LParam, Time: next.Time}); !ok {
+			break
+		}
+		// Unfiltered pmRemove guarantees we never jump over a click or key
+		// queued during a re-entrant SendMessage inside PeekMessageW.
+		var consumed msg
+		r, _, _ = procPeekMessageW.Call(uintptr(unsafe.Pointer(&consumed)), 0, 0, 0, pmRemove)
+		if r == 0 {
+			break
+		}
+		merged, ok := coalesceMousePair(cur, mouseMsgInfo{HWnd: consumed.HWnd, Message: consumed.Message, WParam: consumed.WParam, LParam: consumed.LParam, Time: consumed.Time})
+		if !ok {
+			// Preserve FIFO order: dispatch the previously accumulated message
+			// first, then let the caller handle consumed.
+			procTranslateMessage.Call(uintptr(unsafe.Pointer(m)))
+			procDispatchMessageW.Call(uintptr(unsafe.Pointer(m)))
+			if consumed.Message == wmQuit {
+				procPostQuitMessage.Call(consumed.WParam)
+				return false
+			}
+			*m = consumed
+			break
+		}
+		cur = merged
+		m.WParam = cur.WParam
+		m.LParam = cur.LParam
+		m.Time = cur.Time
+		m.Pt = consumed.Pt
+	}
+	return true
 }
 
 // Quit ends the event loop. Modal loops (dialogs, menus) end too: they
@@ -233,6 +286,9 @@ func (b *Backend) Step() {
 		}
 		if m.Message == wmQuit {
 			procPostQuitMessage.Call(m.WParam) // for the loop running outside
+			return
+		}
+		if !coalesceMouseMsg(&m) {
 			return
 		}
 		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))

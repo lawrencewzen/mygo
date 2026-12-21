@@ -260,9 +260,10 @@ type engine struct {
 	// webPlaces are where the frame shows web views (WebView), and webOut
 	// what the host got of them; webShown tells that the last frame
 	// showed some.
-	webPlaces []webPlace
-	webOut    []placedWebView
-	webShown  bool
+	webPlaces     []webPlace
+	webOut        []placedWebView
+	webPlaceCache []webViewCacheEntry
+	webShown      bool
 	// platformViews stand for the views of the platform the window shows
 	// (NativeView): a few, which a slice finds them among.
 	platformViews []*platformView
@@ -1920,6 +1921,8 @@ func (rt *engine) close() {
 	rt.afterInputs = nil
 	clear(rt.afterBuild)
 	rt.afterBuild = nil
+	clear(rt.webPlaceCache)
+	rt.webPlaceCache = nil
 	clear(rt.inputs)
 	rt.inputs = nil
 	rt.arena.rt = nil

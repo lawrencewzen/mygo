@@ -119,6 +119,9 @@ const (
 	iterMoveNext                  = 5
 	deferralComplete              = 3
 	procFailedGetKind             = 3
+	wv3TrySuspend                 = 68  // ICoreWebView2_3
+	wv3Resume                     = 69  // ICoreWebView2_3
+	wv3GetIsSuspended             = 70  // ICoreWebView2_3
 	wv4AddDownloadStarting        = 75  // ICoreWebView2_4
 	wv13GetProfile                = 105 // ICoreWebView2_13
 	profile2ClearBrowsingDataAll  = 12  // ICoreWebView2Profile2
@@ -173,6 +176,7 @@ var (
 	iidICoreWebView2WebMessageReceivedEventArgs2 = guid("06fc7ab7-c90c-4297-9389-33ca01cf6d5e")
 	iidICoreWebView2NavigationStartingEventArgs3 = guid("ddffe494-4942-4bd2-ab73-35b8ff40e19f")
 	iidICoreWebView2File                         = guid("f2c19559-6bc1-4583-a757-90021be9afec")
+	iidICoreWebView2_3                           = guid("a0d6df20-3b92-416d-aa0c-437a9c727857")
 	iidICoreWebView2_4                           = guid("20d02d59-6df2-42dc-bd06-f98a694b1302")
 	iidICoreWebView2_8                           = guid("e9632730-6e1e-43ab-b7b8-7b2c9e62e094")
 	iidICoreWebView2_13                          = guid("f75f09a8-667e-4983-88d6-c8773f315e84")

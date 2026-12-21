@@ -105,6 +105,8 @@ type window struct {
 	// effect fades the page itself, where the placement says it does not
 	// show whole, which the clip visual's sub-tree is composed by.
 	effect         uintptr
+	embedState     webViewCommitState
+	suspendState   webViewSuspendState
 	shown, focused bool
 	hidden         bool
 	cursor         uintptr
@@ -556,8 +558,14 @@ func (w *window) message(m uint32, wp, lp uintptr) (uintptr, bool) {
 			w.surface.dxgiOccluded = false
 			w.surface.send(platform.SurfaceEvent{Kind: platform.SurfaceShown})
 		}
+		dirty := false
 		for _, v := range w.webViews {
-			v.placeEmbedded()
+			if v.placeEmbedded() {
+				dirty = true
+			}
+		}
+		if dirty && w.surface != nil && w.surface.layer != nil {
+			w.surface.layer.commit()
 		}
 		if inputRegionShown != nil {
 			inputRegionShown(w, wp != 0)
@@ -697,9 +705,13 @@ func (w *window) sized(kind uintptr) {
 		// which fitting it draws at once. The window's own pixels under
 		// the surface take it too, which show where the window next
 		// shrinks, until DWM takes its new size (fillUnder).
-		w.surface.fillUncovered()
+		if kind != sizeMinimized {
+			w.surface.fillUncovered()
+		}
 		w.surface.fit()
-		w.surface.fillUnder()
+		if kind != sizeMinimized {
+			w.surface.fillUnder()
+		}
 	}
 	if kind != sizeMinimized {
 		w.layoutControls()
