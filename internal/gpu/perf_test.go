@@ -1,6 +1,8 @@
 package gpu
 
 import (
+	"image"
+	"math"
 	"testing"
 
 	"github.com/egoist/mygo/internal/scene"
@@ -212,4 +214,113 @@ func BenchmarkBuildEightPanesOneLineDirty(b *testing.B) {
 	b.ReportMetric(float64(len(bld.Instances)), "instances")
 	b.ReportMetric(float64(len(bld.Batches)), "batches")
 	b.ReportMetric(float64(len(bld.Instances)*InstanceSize), "vb_bytes")
+}
+
+// TestBuildDamagedGlyphRunAllSkippedMarksPruned checks that a glyph run whose
+// bounding box touches damage in blank space between glyphs sets WasPruned(i)
+// and does not trigger a false pipeline change in Pipelines.Damage (P1-4c).
+func TestBuildDamagedGlyphRunAllSkippedMarksPruned(t *testing.T) {
+	atlas := &scene.Atlas{W: 64, H: 64}
+	s := &scene.Scene{
+		Width: 400, Height: 100, MaskAtlas: atlas, ColorAtlas: atlas,
+		Glyphs: []scene.Glyph{
+			{X: 10, Y: 10, W: 8, H: 12, U: 1, V: 1, UW: 8, VH: 12, Color: scene.Color{A: 255}},
+			{X: 100, Y: 10, W: 8, H: 12, U: 1, V: 1, UW: 8, VH: 12, Color: scene.Color{A: 255}},
+		},
+		Ops: []scene.Op{{Kind: scene.OpGlyphs, Start: 0, End: 2}},
+	}
+	var b Builder
+	b.Classes = true
+	var d scene.Differ
+	d.Reach = 1
+	d.Diff(s)
+	b.Build(s, func(*scene.Image) uintptr { return 1 })
+	var pipes Pipelines
+	pipeFn := func(i int) uint64 { return uint64(b.Batches[i].Class) + 1 }
+	pipes.Damage(&b, pipeFn, &d, nil, false)
+	pipes.Remember()
+	d.Remember(s)
+
+	// Dirty rect sits strictly in the blank gap between glyphs x=18..100.
+	d.Diff(s)
+	b.BuildDamaged(s, func(*scene.Image) uintptr { return 1 }, []Scissor{{Left: 40, Top: 10, Right: 60, Bottom: 22}})
+	if !b.WasPruned(0) {
+		t.Fatal("expected op 0 to be marked pruned when all glyphs miss damage")
+	}
+	extra := pipes.Damage(&b, pipeFn, &d, nil, true)
+	if len(extra) != 0 {
+		t.Fatalf("expected no false pipeline change damage, got %v", extra)
+	}
+}
+
+// TestPipelinesCarry verifies that Carry remaps cached pipeline keys across
+// shifted ops when a frame skips rebuilding (P1-4b).
+func TestPipelinesCarry(t *testing.T) {
+	s1 := &scene.Scene{Width: 100, Height: 100}
+	s1.BeginRegion(1, 1)
+	s1.Ops = append(s1.Ops, scene.Op{Kind: scene.OpFill, Rect: scene.Rect{X: -50, Y: 0, W: 10, H: 10}, Color: scene.Color{R: 255, A: 255}})
+	s1.EndRegion()
+	s1.BeginRegion(2, 1)
+	s1.Ops = append(s1.Ops, scene.Op{Kind: scene.OpFill, Rect: scene.Rect{X: 10, Y: 10, W: 20, H: 20}, Color: scene.Color{G: 255, A: 255}})
+	s1.EndRegion()
+
+	var b Builder
+	b.Classes = true
+	b.Build(s1, func(*scene.Image) uintptr { return 1 })
+	var d scene.Differ
+	d.Reach = 1
+	d.Diff(s1)
+	var p Pipelines
+	pipeFn := func(i int) uint64 { return uint64(b.Batches[i].Class) + 10 }
+	p.Damage(&b, pipeFn, &d, nil, false)
+	p.Remember()
+	d.Remember(s1)
+
+	// Insert an offscreen op in region 1 so region 2 shifts by +1.
+	s2 := &scene.Scene{Width: 100, Height: 100}
+	s2.BeginRegion(1, 2)
+	s2.Ops = append(s2.Ops,
+		scene.Op{Kind: scene.OpFill, Rect: scene.Rect{X: -50, Y: 0, W: 10, H: 10}, Color: scene.Color{R: 255, A: 255}},
+		scene.Op{Kind: scene.OpFill, Rect: scene.Rect{X: -40, Y: 0, W: 10, H: 10}, Color: scene.Color{B: 255, A: 255}},
+	)
+	s2.EndRegion()
+	s2.BeginRegion(2, 1)
+	s2.Ops = append(s2.Ops, scene.Op{Kind: scene.OpFill, Rect: scene.Rect{X: 10, Y: 10, W: 20, H: 20}, Color: scene.Color{G: 255, A: 255}})
+	s2.EndRegion()
+
+	d.Diff(s2)
+	p.Carry(&d, len(s2.Ops))
+	d.Remember(s2)
+	if len(p.last) != len(s2.Ops) {
+		t.Fatalf("Carry len = %d, want %d", len(p.last), len(s2.Ops))
+	}
+	if p.last[len(s2.Ops)-2] == 0 {
+		t.Fatalf("expected shifted region 2 op key to be preserved, got %v", p.last)
+	}
+	_ = image.Rectangle{}
+}
+
+// TestJoinNonOverlappingRespectsContinuousAndNaN checks hardening in joinLast
+// and batchContained against Continuous mismatch and NaN coordinates.
+func TestJoinNonOverlappingRespectsContinuousAndNaN(t *testing.T) {
+	red := scene.Color{R: 255, A: 255}
+	s := &scene.Scene{Width: 400, Height: 200, Ops: []scene.Op{
+		{Kind: scene.OpPushClip, Rect: scene.Rect{X: 0, Y: 0, W: 200, H: 200}},
+		{Kind: scene.OpFill, Rect: scene.Rect{X: 10, Y: 10, W: 60, H: 40}, Radii: scene.Uniform(6), Continuous: false, Color: red},
+		{Kind: scene.OpPopClip},
+		{Kind: scene.OpPushClip, Rect: scene.Rect{X: 200, Y: 0, W: 200, H: 200}},
+		{Kind: scene.OpFill, Rect: scene.Rect{X: 220, Y: 10, W: 60, H: 40}, Radii: scene.Uniform(6), Continuous: true, Color: red},
+		{Kind: scene.OpPopClip},
+	}}
+	b := Builder{Classes: true}
+	b.Build(s, func(*scene.Image) uintptr { return 1 })
+	if len(b.Batches) != 2 {
+		t.Fatalf("Continuous mismatch should stay 2 batches, got %d: %+v", len(b.Batches), b.Batches)
+	}
+
+	b.Instances = []Instance{{Rect: [4]float32{float32(math.NaN()), 10, 20, 20}}}
+	bt := Batch{Start: 0, Count: 1, Scissor: Scissor{0, 0, 200, 200}}
+	if b.batchContained(&bt) {
+		t.Fatal("batchContained returned true for NaN rect")
+	}
 }

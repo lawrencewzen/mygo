@@ -15,6 +15,7 @@ type canvasDirtyState struct {
 	part          gpu.Part
 	held          bool
 	hasScroll     bool
+	scrollRect    image.Rectangle
 	scrollExposed image.Rectangle
 }
 
@@ -25,6 +26,7 @@ func (c *canvasDirtyState) init() {
 func (c *canvasDirtyState) reset() {
 	c.held = false
 	c.hasScroll = false
+	c.scrollRect = image.Rectangle{}
 	c.scrollExposed = image.Rectangle{}
 	c.diff.Invalidate()
 }
@@ -32,19 +34,34 @@ func (c *canvasDirtyState) reset() {
 func (c *canvasDirtyState) release() {
 	c.held = false
 	c.hasScroll = false
+	c.scrollRect = image.Rectangle{}
 	c.scrollExposed = image.Rectangle{}
 	c.diff.Release()
 }
 
-func (c *canvasDirtyState) recordScroll(exposed image.Rectangle) {
+// recordScroll records a pending GPU scroll-shift blit of rect by dy pixels
+// that exposed exposed. If another scroll was already queued for the same rect
+// before drawCanvas ran, the previously exposed strip is shifted along with
+// the second blit so stale pixels are never copied forward unredrawn.
+func (c *canvasDirtyState) recordScroll(rect image.Rectangle, dy int, exposed image.Rectangle) {
 	if exposed.Empty() {
 		return
 	}
-	if c.hasScroll {
-		c.scrollExposed = c.scrollExposed.Union(exposed)
-	} else {
-		c.scrollExposed = exposed
+	if !c.hasScroll {
 		c.hasScroll = true
+		c.scrollRect = rect
+		c.scrollExposed = exposed
+		return
+	}
+	if c.scrollRect != rect {
+		c.reset()
+		return
+	}
+	shifted := c.scrollExposed.Intersect(rect).Add(image.Pt(0, -dy)).Intersect(rect)
+	if shifted.Empty() {
+		c.scrollExposed = exposed
+	} else {
+		c.scrollExposed = shifted.Union(exposed)
 	}
 }
 
@@ -53,6 +70,7 @@ func (c *canvasDirtyState) recordScroll(exposed image.Rectangle) {
 func (c *canvasDirtyState) plan(s *scene.Scene, canPartial bool) (part *gpu.Part, damage []image.Rectangle, known, skip bool) {
 	if !canPartial {
 		c.hasScroll = false
+		c.scrollRect = image.Rectangle{}
 		c.scrollExposed = image.Rectangle{}
 		return nil, nil, false, false
 	}
@@ -60,17 +78,28 @@ func (c *canvasDirtyState) plan(s *scene.Scene, canPartial bool) (part *gpu.Part
 	known = known && c.held
 	grow := func(d []image.Rectangle) []image.Rectangle { return c.diff.AddBackdrops(s, d) }
 	if c.hasScroll {
-		exposed := c.scrollExposed
+		scrollRect, exposed := c.scrollRect, c.scrollExposed
 		c.hasScroll = false
+		c.scrollRect = image.Rectangle{}
 		c.scrollExposed = image.Rectangle{}
-		if c.held && c.part.Set([]image.Rectangle{exposed}, s.Width, s.Height, grow) {
-			if len(c.part.Rects) == 0 {
-				c.diff.Remember(s)
-				return nil, nil, known, true
-			}
-			return &c.part, []image.Rectangle{exposed}, known, false
+		if !known {
+			return nil, nil, false, false
 		}
-		return nil, damage, known, false
+		merged := []image.Rectangle{exposed}
+		for _, r := range damage {
+			if !r.In(scrollRect) {
+				merged = append(merged, r)
+			}
+		}
+		if c.part.Set(merged, s.Width, s.Height, grow) {
+			if len(c.part.Rects) == 0 {
+				c.pipelines.Carry(&c.diff, len(s.Ops))
+				c.diff.Remember(s)
+				return nil, nil, true, true
+			}
+			return &c.part, merged, true, false
+		}
+		return nil, merged, true, false
 	}
 	if !known {
 		return nil, nil, false, false
@@ -80,6 +109,7 @@ func (c *canvasDirtyState) plan(s *scene.Scene, canPartial bool) (part *gpu.Part
 	}
 	if c.part.Set(damage, s.Width, s.Height, grow) {
 		if len(c.part.Rects) == 0 {
+			c.pipelines.Carry(&c.diff, len(s.Ops))
 			c.diff.Remember(s)
 			return nil, nil, true, true
 		}

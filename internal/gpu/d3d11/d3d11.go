@@ -1109,6 +1109,7 @@ func (r *Renderer) drawFrame(s *scene.Scene) (bool, error) {
 				// What changed is outside the frame: the swap chain shows
 				// it already.
 				r.redrew = redrewNothing
+				r.pipelines.Carry(&r.diff, len(s.Ops))
 				r.diff.Remember(s)
 				return false, nil
 			}
@@ -1141,6 +1142,7 @@ func (r *Renderer) drawFrame(s *scene.Scene) (bool, error) {
 			if err != nil {
 				return false, err
 			}
+			r.pipelines.Damage(&r.b, r.batchKey, &r.diff, extra, known)
 		}
 	}
 	r.held = false
@@ -1157,7 +1159,10 @@ func (r *Renderer) drawFrame(s *scene.Scene) (bool, error) {
 // batchKey returns what batch i of the frame built draws with: its pixel
 // shader and blending (gpu.Pipelines).
 func (r *Renderer) batchKey(i int) uint64 {
-	bt := &r.b.Batches[i]
+	return r.batchKeyOf(&r.b.Batches[i])
+}
+
+func (r *Renderer) batchKeyOf(bt *gpu.Batch) uint64 {
 	_, ps, _ := r.pipeline(bt)
 	key := uint64(ps) << 1
 	if bt.Hole {
@@ -1189,7 +1194,7 @@ func (r *Renderer) drawCanvas(c *scene.Image) error {
 		r.canvases[c.ID()] = t
 	}
 	t.lastFrame = r.frame // drawn or shown: the sweep keeps a transient canvas's texture
-	if t.tex != 0 && t.w == c.W && t.h == c.H && t.ver == c.Version() {
+	if t.tex != 0 && t.w == c.W && t.h == c.H && t.ver == c.Version() && !t.dirty.hasScroll {
 		return nil
 	}
 	if t.tex == 0 || t.w != c.W || t.h != c.H {
@@ -1220,7 +1225,8 @@ func (r *Renderer) drawCanvas(c *scene.Image) error {
 	if err != nil {
 		return err
 	}
-	extra := t.dirty.pipelines.Damage(&t.b, r.batchKey, &t.dirty.diff, damage, known)
+	canvasKey := func(i int) uint64 { return r.batchKeyOf(&t.b.Batches[i]) }
+	extra := t.dirty.pipelines.Damage(&t.b, canvasKey, &t.dirty.diff, damage, known)
 	if part != nil && !rectsCoveredBy(extra, part.Rects, cs.Width, cs.Height) {
 		if t.dirty.part.Set(extra, cs.Width, cs.Height, func(d []image.Rectangle) []image.Rectangle { return t.dirty.diff.AddBackdrops(cs, d) }) {
 			part = &t.dirty.part
@@ -1231,7 +1237,9 @@ func (r *Renderer) drawCanvas(c *scene.Image) error {
 		if err != nil {
 			return err
 		}
+		t.dirty.pipelines.Damage(&t.b, canvasKey, &t.dirty.diff, extra, known)
 	}
+	t.dirty.held = false
 	if err := r.drawBuilt(built, &t.b, t.rtv, part); err != nil {
 		return err
 	}
@@ -1254,7 +1262,12 @@ func (r *Renderer) ScrollCanvas(c *scene.Image, rect image.Rectangle, dy int) (e
 	if t == nil || t.tex == 0 || !t.dirty.held || t.w != c.W || t.h != c.H {
 		return image.Rectangle{}, false
 	}
-	src, dst, exp, valid := planCanvasScroll(image.Rect(0, 0, t.w, t.h), rect, dy)
+	clipped := rect.Intersect(image.Rect(0, 0, t.w, t.h))
+	if t.dirty.hasScroll && t.dirty.scrollRect != clipped {
+		t.dirty.reset()
+		return image.Rectangle{}, false
+	}
+	src, dst, exp, valid := planCanvasScroll(image.Rect(0, 0, t.w, t.h), clipped, dy)
 	if !valid {
 		return image.Rectangle{}, false
 	}
@@ -1269,7 +1282,7 @@ func (r *Renderer) ScrollCanvas(c *scene.Image, rect image.Rectangle, dy int) (e
 	call(r.ctx, ctxCopySubresourceRegion, r.canvasScratch.tex, 0, 0, 0, 0, t.tex, 0, uintptr(unsafe.Pointer(&srcBox)))
 	stageBox := box{Left: 0, Top: 0, Right: uint32(sw), Bottom: uint32(sh), Back: 1}
 	call(r.ctx, ctxCopySubresourceRegion, t.tex, 0, uintptr(dst.Min.X), uintptr(dst.Min.Y), 0, r.canvasScratch.tex, 0, uintptr(unsafe.Pointer(&stageBox)))
-	t.dirty.recordScroll(exp)
+	t.dirty.recordScroll(clipped, dy, exp)
 	return exp, true
 }
 

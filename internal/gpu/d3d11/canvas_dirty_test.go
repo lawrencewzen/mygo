@@ -82,9 +82,11 @@ func TestCanvasDirtyStatePlan(t *testing.T) {
 	}
 	st.remember(s2)
 
-	// Frame 4: pending scroll shifts -> partial redraw of coalesced exposed strip.
-	st.recordScroll(image.Rect(0, 360, 400, 380))
-	st.recordScroll(image.Rect(0, 380, 400, 400))
+	// Frame 4: chained same-rect scroll shifts shift previously exposed pixels
+	// forward so both strips are covered by one partial redraw (P0-3b).
+	scrollView := image.Rect(0, 0, 400, 400)
+	st.recordScroll(scrollView, 20, image.Rect(0, 380, 400, 400))
+	st.recordScroll(scrollView, 20, image.Rect(0, 380, 400, 400))
 	part, _, known, skip = st.plan(s2, true)
 	if skip || !known || part == nil || len(part.Rects) != 1 {
 		t.Fatalf("scroll strip: part=%v known=%v skip=%v, want 1 partial rect", part, known, skip)
@@ -94,9 +96,40 @@ func TestCanvasDirtyStatePlan(t *testing.T) {
 	}
 	st.remember(s2)
 
+	// Frame 4b: scroll inside sub-rect PLUS change outside sub-rect must merge
+	// both exposed strip and outside damage (P0-3a).
+	sub := image.Rect(0, 100, 400, 400)
+	s2b := makeScene(scene.Color{R: 123, A: 255}, nil)
+	st.recordScroll(sub, 20, image.Rect(0, 380, 400, 400))
+	part, _, known, skip = st.plan(s2b, true)
+	if skip || !known || part == nil || len(part.Rects) != 2 {
+		t.Fatalf("scroll+outside damage: part=%v known=%v skip=%v, want 2 rects", part, known, skip)
+	}
+	st.remember(s2b)
+
+	// Frame 4c: scroll followed by Clear change (known==false) falls back whole (P0-3a).
+	sClear := makeScene(scene.Color{R: 123, A: 255}, nil)
+	sClear.Clear = scene.Color{R: 10, G: 10, B: 10, A: 255}
+	st.recordScroll(sub, 20, image.Rect(0, 380, 400, 400))
+	part, _, known, skip = st.plan(sClear, true)
+	if part != nil || known || skip {
+		t.Fatalf("scroll+clear change should redraw whole: part=%v known=%v skip=%v", part, known, skip)
+	}
+	st.remember(sClear)
+
+	// Frame 4d: mismatched scrollRect resets safely.
+	st.recordScroll(sub, 20, image.Rect(0, 380, 400, 400))
+	st.recordScroll(image.Rect(0, 0, 400, 400), 20, image.Rect(0, 380, 400, 400))
+	if st.hasScroll || st.held {
+		t.Fatalf("expected mismatched scrollRect to reset state: hasScroll=%v held=%v", st.hasScroll, st.held)
+	}
+	st.plan(sClear, true)
+	st.remember(sClear)
+
 	// Frame 5: >50% area changed -> full redraw fallback.
 	big := scene.Op{Kind: scene.OpFill, Rect: scene.Rect{X: 0, Y: 0, W: 400, H: 300}, Color: scene.Color{B: 255, A: 255}}
-	s3 := makeScene(scene.Color{R: 250, A: 255}, &big)
+	s3 := makeScene(scene.Color{R: 123, A: 255}, &big)
+	s3.Clear = sClear.Clear
 	part, _, _, skip = st.plan(s3, true)
 	if part != nil || skip {
 		t.Fatalf("large change should redraw whole: part=%v skip=%v", part, skip)

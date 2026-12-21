@@ -328,6 +328,7 @@ func (d *Differ) diffRegionRange(pStart, pEnd, cStart, cEnd int, pRegs, cRegs []
 		return false, true
 	}
 	cPos := cStart
+	maxPrevIdx := -1
 	for _, cr := range cRegs {
 		if damageRange(d.next, cPos, cr.start) {
 			return false, true
@@ -348,6 +349,15 @@ func (d *Differ) diffRegionRange(pStart, pEnd, cStart, cEnd int, pRegs, cRegs []
 		if cr.end < len(d.matches) {
 			d.matches[cr.end] = pr.end
 		}
+		if pi < maxPrevIdx {
+			// Region order inverted (Z-order change): damage both old and new
+			// bounds so overlapping pixels are guaranteed to redraw.
+			if damageRange(d.bounds, pr.start+1, pr.end) || damageRange(d.next, cr.start+1, cr.end) {
+				return false, true
+			}
+			continue
+		}
+		maxPrevIdx = pi
 		_, ov := d.diffFlatRange(pr.start+1, pr.end, cr.start+1, cr.end, same, frameArea)
 		if ov {
 			return false, true
@@ -501,6 +511,9 @@ func (d *Differ) AddBackdrops(s *Scene, damage []image.Rectangle) []image.Rectan
 // same reports whether operation i of the last scene draws what operation
 // j of s does.
 func (d *Differ) same(i int, s *Scene, j int, maskRects, colorRects []image.Rectangle) bool {
+	if d.bounds[i] != d.next[j] {
+		return false
+	}
 	a, b := d.ops[i], s.Ops[j]
 	// Glyphs and effects are compared by what Start and End point at.
 	sa, sb := a.Start, b.Start

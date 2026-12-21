@@ -291,3 +291,18 @@ func (p *Pipelines) Damage(b *Builder, pipe func(i int) uint64, d *scene.Differ,
 // Remember keeps the hashes of the frame Damage was given last, drawn, to
 // compare the next with.
 func (p *Pipelines) Remember() { p.keys, p.last = p.last, p.keys }
+
+// Carry remaps p.last to match the op layout of the scene d just diffed when
+// a frame skips rebuilding (for example, when changes fell outside the frame).
+// Call before d.Remember(s).
+func (p *Pipelines) Carry(d *scene.Differ, n int) {
+	p.keys = slices.Grow(p.keys[:0], n)[:n]
+	for j := range n {
+		if i, ok := d.Match(j); ok && i < len(p.last) {
+			p.keys[j] = p.last[i]
+		} else {
+			p.keys[j] = 0
+		}
+	}
+	p.Remember()
+}

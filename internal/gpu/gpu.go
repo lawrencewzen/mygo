@@ -684,6 +684,10 @@ func (b *Builder) BuildDamaged(s *scene.Scene, image func(*scene.Image) uintptr,
 				}
 				b.add(in, 0, op.Transform.Mul(g.Transform))
 			}
+			if useDamage && int(b.OpStart[i]) == len(b.Instances) && op.End > op.Start {
+				b.pruned[i] = true
+				b.Pruned++
+			}
 		case scene.OpEffect:
 			if !op.Rect.Empty() && int(op.Start) < len(s.Effects) && s.Effects[op.Start].Effect != nil {
 				if useDamage && !opHitsDamage(cur.scissor, op.Transform, op.Rect, damage) {
@@ -809,7 +813,7 @@ func (b *Builder) batchContained(bt *Batch) bool {
 		if in.Params[0] == 1 {
 			e += 3 * in.Params[2]
 		}
-		if in.Rect[0]-e < left || in.Rect[1]-e < top || in.Rect[0]+in.Rect[2]+e > right || in.Rect[1]+in.Rect[3]+e > bottom {
+		if !(in.Rect[0]-e >= left && in.Rect[1]-e >= top && in.Rect[0]+in.Rect[2]+e <= right && in.Rect[1]+in.Rect[3]+e <= bottom) {
 			return false
 		}
 	}
@@ -846,7 +850,7 @@ func (b *Builder) joinLast() {
 		last := &b.Batches[n-2]
 		// 1. Non-overlapping adjacent same-class batches (e.g. sibling panes).
 		if last.Scissor != bt.Scissor && last.Scissor.intersect(bt.Scissor).Empty() &&
-			last.Class == bt.Class && last.Joined == bt.Joined &&
+			last.Class == bt.Class && last.Joined == bt.Joined && last.Continuous == bt.Continuous &&
 			last.ClipMask == bt.ClipMask && last.Opaque == bt.Opaque &&
 			last.Effect == nil && bt.Effect == nil && !last.Hole && !bt.Hole &&
 			last.Image == bt.Image && last.Chroma == bt.Chroma &&

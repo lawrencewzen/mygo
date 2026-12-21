@@ -241,3 +241,78 @@ func TestDifferSteadyRegionScene(t *testing.T) {
 		t.Fatalf("expected steady pre=%d, got %d", len(s.Ops), d.pre)
 	}
 }
+
+// TestDifferRegionsReorderedDamagesOverlap verifies that swapping two
+// overlapping regions (Z-order inversion) with unchanged interiors still
+// produces damage covering their overlap (P0-2a).
+func TestDifferRegionsReorderedDamagesOverlap(t *testing.T) {
+	make := func(firstID, secondID uint64, firstColor, secondColor Color) *Scene {
+		s := &Scene{Width: 300, Height: 300}
+		s.BeginRegion(firstID, 1)
+		s.Ops = append(s.Ops, Op{Kind: OpFill, Rect: Rect{X: 20, Y: 20, W: 100, H: 100}, Color: firstColor})
+		s.EndRegion()
+		s.BeginRegion(secondID, 1)
+		s.Ops = append(s.Ops, Op{Kind: OpFill, Rect: Rect{X: 60, Y: 60, W: 100, H: 100}, Color: secondColor})
+		s.EndRegion()
+		return s
+	}
+	red, blue := Color{R: 255, A: 255}, Color{B: 255, A: 255}
+	s1 := make(1, 2, red, blue)
+	s2 := make(2, 1, blue, red)
+	d := Differ{Reach: 1}
+	d.Diff(s1)
+	d.Remember(s1)
+	dmg, ok := d.Diff(s2)
+	if !ok {
+		t.Fatal("expected partial damage, got full redraw")
+	}
+	overlap := image.Rect(60, 60, 120, 120)
+	covered := false
+	for _, r := range dmg {
+		if overlap.In(r) {
+			covered = true
+			break
+		}
+	}
+	if !covered {
+		t.Fatalf("reordered overlapping regions missed overlap %v: dmg=%v", overlap, dmg)
+	}
+}
+
+// TestDifferOuterClipAddedAroundRegion verifies that adding or removing an
+// outer OpPushClip around an unchanged region damages the clipped/unclipped
+// bounds inside that region (P0-2b).
+func TestDifferOuterClipAddedAroundRegion(t *testing.T) {
+	unclipped := &Scene{Width: 400, Height: 200}
+	unclipped.BeginRegion(1, 1)
+	unclipped.Ops = append(unclipped.Ops, Op{Kind: OpFill, Rect: Rect{X: 10, Y: 10, W: 200, H: 100}, Color: Color{R: 255, A: 255}})
+	unclipped.EndRegion()
+
+	clipped := &Scene{Width: 400, Height: 200}
+	clipped.Ops = append(clipped.Ops, Op{Kind: OpPushClip, Rect: Rect{X: 0, Y: 0, W: 100, H: 200}})
+	clipped.BeginRegion(1, 1)
+	clipped.Ops = append(clipped.Ops, Op{Kind: OpFill, Rect: Rect{X: 10, Y: 10, W: 200, H: 100}, Color: Color{R: 255, A: 255}})
+	clipped.EndRegion()
+	clipped.Ops = append(clipped.Ops, Op{Kind: OpPopClip})
+
+	lost := image.Rect(105, 10, 210, 110)
+	for _, pair := range [][2]*Scene{{unclipped, clipped}, {clipped, unclipped}} {
+		d := Differ{Reach: 1}
+		d.Diff(pair[0])
+		d.Remember(pair[0])
+		dmg, ok := d.Diff(pair[1])
+		if !ok {
+			t.Fatal("expected partial damage")
+		}
+		covered := false
+		for _, r := range dmg {
+			if lost.In(r) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			t.Errorf("clip change missed %v: dmg=%v", lost, dmg)
+		}
+	}
+}
