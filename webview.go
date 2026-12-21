@@ -139,6 +139,43 @@ func (v *WebView) Focus() {
 	})
 }
 
+// Suspend asks the platform backend to suspend the web view's renderer while
+// hidden, releasing timers and GPU memory. It is a safe no-op when v is nil,
+// destroyed, or on platforms that do not support suspension.
+func (v *WebView) Suspend() {
+	if v == nil || v.w == nil {
+		return
+	}
+	onMain(func() {
+		if n, ok := v.w.native.(*webViewNative); ok {
+			if s, ok := n.web.(interface {
+				Suspend()
+				Resume()
+			}); ok {
+				s.Suspend()
+			}
+		}
+	})
+}
+
+// Resume resumes a suspended web view. It is a safe no-op when v is nil,
+// destroyed, or on platforms that do not support suspension.
+func (v *WebView) Resume() {
+	if v == nil || v.w == nil {
+		return
+	}
+	onMain(func() {
+		if n, ok := v.w.native.(*webViewNative); ok {
+			if s, ok := n.web.(interface {
+				Suspend()
+				Resume()
+			}); ok {
+				s.Resume()
+			}
+		}
+	})
+}
+
 // SetBackgroundColor sets the color filling the web view until its page
 // paints, in the syntax of WebViewOptions.BackgroundColor, as when the
 // app's own theme changes; one given with light-dark follows the

@@ -209,6 +209,25 @@ type spanCache struct {
 	// inline holds the spans of a paragraph with elements inside it, its
 	// own and theirs, made again each frame (inlineSpans).
 	inline []Span
+	// Value-only cache for update(): avoids retaining caller strings while
+	// skipping utf8.RuneCountInString and FNV color hashing on unchanged spans
+	// and staying 100% immune to in-place slice mutations.
+	textLens  []int
+	paintKeys []spanPaintKey
+}
+
+type spanPaintKey struct {
+	color    Color
+	colorSet bool
+	paints   bool
+}
+
+func spanPaintKeyOf(s Span) spanPaintKey {
+	return spanPaintKey{
+		color:    s.Color,
+		colorSet: s.colorSet,
+		paints:   s.Color.A > 0 || s.colorSet || s.Underline || s.WavyUnderline || s.DottedUnderline || s.Strikethrough || s.Background.A > 0 || s.strokeSet || s.shadowSet || s.Shadow.color.A > 0,
+	}
 }
 
 // spanCache returns the element's spanCache, making it the first time.
@@ -242,16 +261,44 @@ func (sc *spanCache) join(spans []Span) string {
 }
 
 // update makes the styles of the cache those of spans, unless they are
-// already.
+// already. It compares value-only fields against cached textLens and
+// paintKeys (reusing cached cumulative rune counts when each span's text
+// matches sc.text bytes), so unchanged spans skip utf8.RuneCountInString and
+// FNV color hashing while remaining 100% sound under in-place slice mutation.
 func (sc *spanCache) update(spans []Span) {
-	same := len(spans) == len(sc.styles) && sc.key != ""
+	n := len(spans)
+	if n == len(sc.styles) && n == len(sc.textLens) && n == len(sc.paintKeys) && sc.key != "" {
+		byteOff := 0
+		same := true
+		for i, s := range spans {
+			tl := len(s.Text)
+			if tl != sc.textLens[i] || byteOff+tl > len(sc.text) || sc.text[byteOff:byteOff+tl] != s.Text {
+				same = false
+				break
+			}
+			if sc.styles[i] != spanStyle(s, sc.styles[i].End) || sc.paintKeys[i] != spanPaintKeyOf(s) {
+				same = false
+				break
+			}
+			byteOff += tl
+		}
+		if same && byteOff == len(sc.text) {
+			return
+		}
+	}
+	sameStyle := n == len(sc.styles) && sc.key != ""
+	sc.textLens = sc.textLens[:0]
+	sc.paintKeys = sc.paintKeys[:0]
 	end := 0
 	paints := false
 	var ch uint64 = 14695981039346656037
 	for i, s := range spans {
 		end += utf8.RuneCountInString(s.Text)
-		paints = paints || s.Color.A > 0 || s.colorSet || s.Underline || s.WavyUnderline || s.DottedUnderline || s.Strikethrough || s.Background.A > 0 || s.strokeSet || s.shadowSet || s.Shadow.color.A > 0
-		same = same && sc.styles[i] == spanStyle(s, end)
+		pk := spanPaintKeyOf(s)
+		sc.textLens = append(sc.textLens, len(s.Text))
+		sc.paintKeys = append(sc.paintKeys, pk)
+		paints = paints || pk.paints
+		sameStyle = sameStyle && sc.styles[i] == spanStyle(s, end)
 		ch = (ch ^ uint64(end)) * 1099511628211
 		ch = (ch ^ uint64(s.Color.R)<<24 ^ uint64(s.Color.G)<<16 ^ uint64(s.Color.B)<<8 ^ uint64(s.Color.A)) * 1099511628211
 		if s.Color.wide != (wideRGB{}) {
@@ -263,16 +310,15 @@ func (sc *spanCache) update(spans []Span) {
 	}
 	sc.paints = paints
 	sc.colorHash = ch
-	if same {
-		return
+	if !sameStyle {
+		sc.styles = sc.styles[:0]
+		end = 0
+		for _, s := range spans {
+			end += utf8.RuneCountInString(s.Text)
+			sc.styles = append(sc.styles, spanStyle(s, end))
+		}
+		sc.key = text.EncodeSpans(sc.styles)
 	}
-	sc.styles = sc.styles[:0]
-	end = 0
-	for _, s := range spans {
-		end += utf8.RuneCountInString(s.Text)
-		sc.styles = append(sc.styles, spanStyle(s, end))
-	}
-	sc.key = text.EncodeSpans(sc.styles)
 }
 
 // spanStyle returns the style of a span ending at rune end, for its

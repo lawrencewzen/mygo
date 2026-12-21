@@ -2,11 +2,13 @@ package ui
 
 import (
 	"fmt"
+	"image"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/internal/platform"
 	"github.com/egoist/mygo/internal/scene"
+	"github.com/egoist/mygo/internal/text"
 )
 
 // TestAnimationPointerMovePreservesRepaintParts verifies that a no-op
@@ -755,4 +757,200 @@ func BenchmarkRetainedLayer8Pane(b *testing.B) {
 	b.Run("Retained_1of8_TailUpdate", func(b *testing.B) { runBench(b, true, true) })
 	b.Run("Plain_Steady", func(b *testing.B) { runBench(b, false, false) })
 	b.Run("Retained_Steady", func(b *testing.B) { runBench(b, true, false) })
+}
+
+// TestRetainLayerInvalidatedOnEvictFrame verifies that an in-place glyph atlas
+// eviction advancing text.System.EvictFrame() without bumping AtlasGen safely
+// invalidates RetainLayer caches so they never sample overwritten UV slots, and
+// that the mid-frame hitKeeper.draw guard schedules a rebuild without blanking
+// the cached texture.
+func TestRetainLayerInvalidatedOnEvictFrame(t *testing.T) {
+	builds := 0
+	var layerNode *node
+	tt := coreNewTester(func(c *context) {
+		ctx := makeContext(c)
+		el := RetainLayer(ctx, "evict-pane", LayerSpec{
+			Rev:      1,
+			W:        160,
+			H:        60,
+			OpaqueBG: RGB(30, 34, 40),
+		}, func(c *Context) {
+			builds++
+			Text(c, "retained text").FontSize(13).TextColor(RGB(230, 230, 230))
+		})
+		layerNode = el.lookup()
+	}, 200, 80)
+
+	// Frame 1: MISS build and record paintedTextFrame.
+	tt.Frame()
+	if builds != 1 {
+		t.Fatalf("frame 1 builds = %d, want 1", builds)
+	}
+	entry := tt.rt.retainedLayers[layerNode.id]
+	if entry == nil || !entry.valid || entry.canvas == nil {
+		t.Fatal("expected valid retained entry with canvas after frame 1")
+	}
+	initialFrame := entry.paintedTextFrame
+	initialVer := entry.canvas.img.Version()
+	genBefore := tt.rt.text.AtlasGen()
+
+	// Frame 2: HIT with unchanged Rev.
+	tt.Frame()
+	if builds != 1 {
+		t.Fatalf("frame 2 builds = %d, want 1 (HIT)", builds)
+	}
+	if entry.canvas.img.Version() != initialVer {
+		t.Fatal("frame 2 unexpectedly repainted cached canvas")
+	}
+
+	// Ensure a glyph is rasterized at <= initialFrame, then age it past
+	// minGlyphEvictAge (64) and churn > maxFonts (512) distinct font sizes so
+	// internal/text performs a real in-place eviction advancing EvictFrame()
+	// without bumping AtlasGen().
+	oldLayout := tt.rt.text.Layout(text.Params{Text: "X", Style: text.Style{Size: 13.125}})
+	for _, g := range oldLayout.Lines[0].Glyphs {
+		tt.rt.text.Glyph(g.Font, g.ID, 1, 0, 0, false)
+	}
+	oldEvictTarget := tt.rt.text.Frame()
+	for range 66 {
+		tt.rt.text.EndFrame()
+	}
+	for i := range 520 {
+		sz := float32(15) + float32(i)*0.25
+		l := tt.rt.text.Layout(text.Params{Text: "A", Style: text.Style{Size: sz}})
+		if len(l.Lines) > 0 && len(l.Lines[0].Glyphs) > 0 {
+			g := l.Lines[0].Glyphs[0]
+			tt.rt.text.Glyph(g.Font, g.ID, 1, 0, 0, false)
+		}
+		if tt.rt.text.EvictFrame() > initialFrame {
+			break
+		}
+	}
+	if tt.rt.text.EvictFrame() <= initialFrame {
+		t.Fatalf("failed to trigger in-place EvictFrame > %d (got %d, oldTarget=%d)",
+			initialFrame, tt.rt.text.EvictFrame(), oldEvictTarget)
+	}
+	if tt.rt.text.AtlasGen() != genBefore {
+		t.Fatalf("in-place eviction unexpectedly bumped AtlasGen %d -> %d", genBefore, tt.rt.text.AtlasGen())
+	}
+
+	// Frame 3: same Rev=1 MUST MISS because EvictFrame() > entry.paintedTextFrame.
+	tt.Frame()
+	if builds != 2 {
+		t.Fatalf("frame 3 builds = %d, want 2 (MISS after EvictFrame)", builds)
+	}
+	if entry.canvas.img.Version() == initialVer {
+		t.Fatal("frame 3 did not repaint retained canvas after EvictFrame")
+	}
+	if entry.paintedTextFrame < tt.rt.text.EvictFrame() {
+		t.Fatalf("rebuilt entry.paintedTextFrame = %d < EvictFrame %d",
+			entry.paintedTextFrame, tt.rt.text.EvictFrame())
+	}
+	rebuiltVer := entry.canvas.img.Version()
+
+	// Frame 4: steady-state HIT again.
+	tt.Frame()
+	if builds != 2 {
+		t.Fatalf("frame 4 builds = %d, want 2 (HIT after rebuild)", builds)
+	}
+	if entry.canvas.img.Version() != rebuiltVer {
+		t.Fatal("frame 4 unexpectedly repainted cached canvas")
+	}
+
+	// Verify mid-frame hitKeeper.draw guard when EvictFrame advances after
+	// build-time canHitRetainedLayer already returned HIT: must invalidate and
+	// schedule a rebuild next frame without overwriting canvas pixels with empty.
+	entry.paintedTextFrame = tt.rt.text.EvictFrame() - 1
+	entry.valid = true
+	entry.dirty = false
+	tt.rt.animating = false
+	cv := entry.canvas
+	cc := cv.cache
+	savedVer := cv.img.Version()
+	hit := entry.hitKeeper.draw(cv, &tt.rt.painter, cc.scale, cc.w, cc.h, cc.ox, cc.oy, cc.view, func(cp *Painter) {
+		t.Fatal("hitKeeper.draw must not invoke paint fn on empty HIT node")
+	})
+	if !hit {
+		t.Fatal("expected hitKeeper.draw to return true (preserving texture until next-frame rebuild)")
+	}
+	if entry.valid || !entry.dirty || !tt.rt.animating {
+		t.Fatalf("expected invalidation+dirty+animating after mid-frame eviction, got valid=%v dirty=%v animating=%v",
+			entry.valid, entry.dirty, tt.rt.animating)
+	}
+	if cv.img.Version() != savedVer {
+		t.Fatal("mid-frame eviction guard must not overwrite existing canvas texture")
+	}
+}
+
+// TestRetainLayerAndCacheVersionEmitRegions verifies balanced OpBeginRegion /
+// OpEndRegion markers for RetainLayer and CacheVersion nodes, and confirms
+// scene.Differ isolates non-adjacent pane updates.
+func TestRetainLayerAndCacheVersionEmitRegions(t *testing.T) {
+	revs := [3]uint64{1, 1, 1}
+	cvVer := uint64(1)
+	colors := [3]Color{RGB(40, 60, 80), RGB(40, 80, 60), RGB(80, 40, 60)}
+	tt := coreNewTester(func(c *context) {
+		ctx := makeContext(c)
+		coreRow(c).Size(360, 100).Children(func() {
+			for i := range 3 {
+				idx := i
+				RetainLayer(ctx, idx, LayerSpec{
+					Rev:      revs[idx],
+					W:        80,
+					H:        80,
+					OpaqueBG: colors[idx],
+				}, func(c *Context) {
+					Box(c).Fill().Background(colors[idx])
+				})
+			}
+			coreBox(c).Width(80).Height(80).CacheVersion(cvVer).Background(RGB(120, 120, 40))
+		})
+	}, 360, 100)
+
+	checkBalanced := func(ops []scene.Op) int {
+		depth, begins := 0, 0
+		for _, op := range ops {
+			switch op.Kind {
+			case scene.OpBeginRegion:
+				depth++
+				begins++
+			case scene.OpEndRegion:
+				depth--
+				if depth < 0 {
+					t.Fatalf("unbalanced OpEndRegion in ops")
+				}
+			}
+		}
+		if depth != 0 {
+			t.Fatalf("unclosed OpBeginRegion: depth=%d", depth)
+		}
+		return begins
+	}
+
+	tt.Frame()
+	if n := checkBalanced(tt.rt.scene.Ops); n != 4 {
+		t.Fatalf("expected 4 region pairs (3 RetainLayer + 1 CacheVersion), got %d", n)
+	}
+	var d scene.Differ
+	d.Diff(&tt.rt.scene)
+	d.Remember(&tt.rt.scene)
+
+	// Update pane 0 and pane 2 only; pane 1 must not be damaged.
+	revs[0], colors[0] = 2, RGB(220, 40, 40)
+	revs[2], colors[2] = 2, RGB(40, 40, 220)
+	tt.Frame()
+	if n := checkBalanced(tt.rt.scene.Ops); n != 4 {
+		t.Fatalf("expected 4 region pairs after update, got %d", n)
+	}
+	dmg, ok := d.Diff(&tt.rt.scene)
+	if !ok {
+		t.Fatal("expected partial region damage, got full redraw")
+	}
+	// Pane 1 occupies roughly x=[80, 160], y=[0, 80].
+	pane1 := image.Rect(85, 5, 155, 75)
+	for _, r := range dmg {
+		if r.Overlaps(pane1) {
+			t.Fatalf("unchanged pane 1 (%v) was damaged by %v", pane1, r)
+		}
+	}
 }

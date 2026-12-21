@@ -31,7 +31,21 @@ type Atlas struct {
 	// Lasting shelves span rows [0, bottom), transient ones [top, H).
 	shelves, transient []shelf
 	bottom, top        int
+	// freeBuckets holds recycled lasting slots (padded w+1 by h+1) bucketed
+	// by rounded height for fast in-place reuse without moving existing
+	// allocations or bumping gen. pendingFree holds slots freed during the
+	// last two frames so GPU work referencing them finishes before reuse.
+	freeBuckets map[int][]freeSlot
+	freeCount   int
+	pendingFree [2][]freeSlot
+	// repackBuf is reused across Repack calls to avoid per-glyph heap allocs.
+	repackBuf []byte
 }
+
+// maxAtlasFreeSlots caps retained recycled slots to bound memory and scan cost.
+const maxAtlasFreeSlots = 512
+
+func freeBucket(h int) int { return (h + 3) / 4 }
 
 type atlasChange struct {
 	version uint64
@@ -39,6 +53,8 @@ type atlasChange struct {
 }
 
 type shelf struct{ y, h, x int }
+
+type freeSlot struct{ x, y, w, h int }
 
 // atlasLog is how many changes an atlas remembers; a renderer further
 // behind uploads the whole atlas.
@@ -84,11 +100,114 @@ func (a *Atlas) Changes(gen, version uint64) (rects []image.Rectangle, full bool
 }
 
 // Alloc reserves a lasting w×h rectangle, keeping a pixel of padding to its
-// right and below it so that filtering never reads a neighbor. It reports
-// false when the atlas is full; the caller then repacks, grows or resets
-// it.
+// right and below it so that filtering never reads a neighbor. It checks
+// recycled slots first so freed glyphs are reused in place without moving
+// existing bitmaps or bumping Generation. It reports false when the atlas is
+// full; the caller then frees stale slots, repacks, grows or resets it.
 func (a *Atlas) Alloc(w, h int) (x, y int, ok bool) {
+	if x, y, ok := a.allocFree(w, h); ok {
+		return x, y, true
+	}
 	return a.alloc(&a.shelves, false, w, h)
+}
+
+// Free queues a lasting w×h rectangle (originally returned by Alloc) for
+// deferred in-place reuse after two AdvanceFrame calls so in-flight GPU work
+// and current-frame scenes cannot observe overwritten pixels. Existing
+// allocations stay valid and Generation does not change.
+func (a *Atlas) Free(x, y, w, h int) {
+	if w <= 0 || h <= 0 || x < 0 || y < 0 || x+w > a.W || y+h > a.H {
+		return
+	}
+	if a.freeCount+len(a.pendingFree[0])+len(a.pendingFree[1]) >= maxAtlasFreeSlots {
+		return
+	}
+	pw, ph := min(w+1, a.W-x), min(h+1, a.H-y)
+	a.pendingFree[0] = append(a.pendingFree[0], freeSlot{x: x, y: y, w: pw, h: ph})
+}
+
+// AdvanceFrame promotes slots freed two frames ago into the reusable free
+// buckets. Call once per frame after the previous frame finishes drawing.
+func (a *Atlas) AdvanceFrame() {
+	if len(a.pendingFree[1]) > 0 {
+		if a.freeBuckets == nil {
+			a.freeBuckets = make(map[int][]freeSlot)
+		}
+		for _, s := range a.pendingFree[1] {
+			if a.freeCount >= maxAtlasFreeSlots {
+				break
+			}
+			b := freeBucket(s.h)
+			a.freeBuckets[b] = append(a.freeBuckets[b], s)
+			a.freeCount++
+		}
+		a.pendingFree[1] = a.pendingFree[1][:0]
+	}
+	if len(a.pendingFree[0]) > 0 {
+		a.pendingFree[1] = append(a.pendingFree[1][:0], a.pendingFree[0]...)
+		a.pendingFree[0] = a.pendingFree[0][:0]
+	}
+}
+
+// FreeCount returns the number of reusable recycled slots (excluding pending
+// deferred slots).
+func (a *Atlas) FreeCount() int { return a.freeCount }
+
+func (a *Atlas) clearFree() {
+	clear(a.freeBuckets)
+	a.freeCount = 0
+	a.pendingFree[0] = a.pendingFree[0][:0]
+	a.pendingFree[1] = a.pendingFree[1][:0]
+}
+
+func (a *Atlas) allocFree(w, h int) (x, y int, ok bool) {
+	if a.freeCount == 0 || w <= 0 || h <= 0 {
+		return 0, 0, false
+	}
+	pw, ph := w+1, h+1
+	maxH := ph + ph/4 + 2
+	maxW := pw + max(pw/2, 8) + 4
+	bMin, bMax := freeBucket(ph), freeBucket(maxH)
+	bestBucket, bestIdx, bestWaste := -1, -1, 0
+	for b := bMin; b <= bMax; b++ {
+		slots := a.freeBuckets[b]
+		for i, s := range slots {
+			if s.w < pw || s.h < ph || s.h > maxH || s.w > maxW {
+				continue
+			}
+			waste := s.w*s.h - pw*ph
+			if bestIdx < 0 || waste < bestWaste {
+				bestBucket, bestIdx, bestWaste = b, i, waste
+				if waste == 0 {
+					break
+				}
+			}
+		}
+		if bestIdx >= 0 && bestWaste == 0 {
+			break
+		}
+	}
+	if bestIdx < 0 {
+		return 0, 0, false
+	}
+	slots := a.freeBuckets[bestBucket]
+	s := slots[bestIdx]
+	last := len(slots) - 1
+	slots[bestIdx] = slots[last]
+	slots = slots[:last]
+	if len(slots) == 0 {
+		delete(a.freeBuckets, bestBucket)
+	} else {
+		a.freeBuckets[bestBucket] = slots
+	}
+	a.freeCount--
+	if rem := s.w - pw; rem >= 8 && a.freeCount < maxAtlasFreeSlots {
+		remSlot := freeSlot{x: s.x + pw, y: s.y, w: rem, h: s.h}
+		rb := freeBucket(remSlot.h)
+		a.freeBuckets[rb] = append(a.freeBuckets[rb], remSlot)
+		a.freeCount++
+	}
+	return s.x, s.y, true
 }
 
 // AllocTransient is Alloc for a rectangle needed until ResetTransient.
@@ -169,6 +288,34 @@ func (a *Atlas) Grow() bool {
 		return false
 	}
 	w, h := min(a.W*2, MaxAtlasSize), min(a.H*2, MaxAtlasSize)
+	return a.growTo(w, h)
+}
+
+// GrowTo grows the atlas in a single allocation to the smallest power-of-two
+// dimensions >= minW and minH (clamped to MaxAtlasSize and >= current size).
+// It reports false when no growth is needed or the atlas is already at its
+// largest.
+func (a *Atlas) GrowTo(minW, minH int) bool {
+	w, h := a.W, a.H
+	for w < minW && w < MaxAtlasSize {
+		w = min(w*2, MaxAtlasSize)
+	}
+	for h < minH && h < MaxAtlasSize {
+		h = min(h*2, MaxAtlasSize)
+	}
+	// Keep atlas square when jumping from tiny initial sizes (e.g. 1x1).
+	if w > h && h < MaxAtlasSize {
+		h = min(w, MaxAtlasSize)
+	} else if h > w && w < MaxAtlasSize {
+		w = min(h, MaxAtlasSize)
+	}
+	if w == a.W && h == a.H {
+		return false
+	}
+	return a.growTo(w, h)
+}
+
+func (a *Atlas) growTo(w, h int) bool {
 	pix := make([]byte, w*h*a.BPP)
 	for j := 0; j < a.bottom; j++ {
 		copy(pix[j*w*a.BPP:], a.Pix[j*a.W*a.BPP:(j+1)*a.W*a.BPP])
@@ -180,8 +327,9 @@ func (a *Atlas) Grow() bool {
 }
 
 // Repack frees the atlas and allocates rects, lasting rectangles of it,
-// again, tallest first, moving their pixels along. It returns where each
-// went, or false, changing nothing, when they do not fit.
+// again, tallest first, moving their pixels along using a double buffer
+// instead of per-glyph heap allocations. It returns where each went, or
+// false, changing nothing, when they do not fit.
 func (a *Atlas) Repack(rects []image.Rectangle) ([]image.Point, bool) {
 	order := make([]int, len(rects))
 	for i := range order {
@@ -193,29 +341,35 @@ func (a *Atlas) Repack(rects []image.Rectangle) ([]image.Point, bool) {
 	plan := Atlas{W: a.W, H: a.H, top: a.H}
 	pos := make([]image.Point, len(rects))
 	for _, i := range order {
-		x, y, ok := plan.Alloc(rects[i].Dx(), rects[i].Dy())
+		x, y, ok := plan.alloc(&plan.shelves, false, rects[i].Dx(), rects[i].Dy())
 		if !ok {
 			return nil, false
 		}
 		pos[i] = image.Pt(x, y)
 	}
-	saved := make([][]byte, len(rects))
+	dstSize := len(a.Pix)
+	if cap(a.repackBuf) < dstSize {
+		a.repackBuf = make([]byte, dstSize)
+	} else {
+		a.repackBuf = a.repackBuf[:dstSize]
+		clear(a.repackBuf)
+	}
+	dst := a.repackBuf
+	src := a.Pix
+	stride := a.W * a.BPP
 	for i, r := range rects {
 		row := r.Dx() * a.BPP
-		b := make([]byte, row*r.Dy())
+		srcX := r.Min.X * a.BPP
+		dstX := pos[i].X * a.BPP
 		for j := 0; j < r.Dy(); j++ {
-			copy(b[j*row:][:row], a.Pix[((r.Min.Y+j)*a.W+r.Min.X)*a.BPP:][:row])
-		}
-		saved[i] = b
-	}
-	clear(a.Pix)
-	for i, r := range rects {
-		row := r.Dx() * a.BPP
-		for j := 0; j < r.Dy(); j++ {
-			copy(a.Pix[((pos[i].Y+j)*a.W+pos[i].X)*a.BPP:][:row], saved[i][j*row:][:row])
+			si := (r.Min.Y+j)*stride + srcX
+			di := (pos[i].Y+j)*stride + dstX
+			copy(dst[di:di+row], src[si:si+row])
 		}
 	}
+	a.Pix, a.repackBuf = dst, src
 	a.shelves, a.bottom = plan.shelves, plan.bottom
+	a.clearFree()
 	a.ResetTransient()
 	a.changedAll()
 	return pos, true
@@ -225,6 +379,7 @@ func (a *Atlas) Repack(rects []image.Rectangle) ([]image.Point, bool) {
 func (a *Atlas) Reset() {
 	clear(a.Pix)
 	a.shelves = a.shelves[:0]
+	a.clearFree()
 	a.bottom = 0
 	a.ResetTransient()
 	a.changedAll()

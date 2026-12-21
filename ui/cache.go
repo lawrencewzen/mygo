@@ -85,6 +85,13 @@ type keptLayer struct {
 
 func (kl keptLayer) opaqueLayer() bool { return kl.opaqueBG.A == 255 }
 
+func (kl keptLayer) regionInfo(e *node) (uint64, uint64, bool) {
+	if kl.hasVer && e != nil && e.id != 0 {
+		return e.id, kl.ver, true
+	}
+	return 0, 0, false
+}
+
 func (kl keptLayer) area(e *node) Rect {
 	box := Rect{e.x, e.y, e.w, e.h}
 	if kl.opaqueBG.A == 255 {
@@ -135,27 +142,30 @@ func (kl keptLayer) area(e *node) Rect {
 // is drawn with changed: the last scene, which differ remembers, and
 // another to paint the next into.
 type layerCache struct {
-	spare        *scene.Scene
-	differ       scene.Differ
-	hasVer       bool
-	ver          uint64
-	builtFrame   uint64
-	paintedFrame uint64
-	w, h         int
-	ox, oy       float32
-	view         Rect
-	scale        float32
-	atlasGen     uint64
-	theme        Theme
-	textParams   scene.TextParams
-	opaqueBG     Color
-	hadAnim      bool
-	painted      bool
+	spare            *scene.Scene
+	differ           scene.Differ
+	hasVer           bool
+	ver              uint64
+	builtFrame       uint64
+	paintedFrame     uint64
+	w, h             int
+	ox, oy           float32
+	view             Rect
+	scale            float32
+	atlasGen         uint64
+	paintedTextFrame uint64
+	theme            Theme
+	textParams       scene.TextParams
+	opaqueBG         Color
+	hadAnim          bool
+	painted          bool
 }
 
 // paintCanvasOpaque clears cv to opaque bg and paints fn with opaque=true so
 // subpixel (ClearType) text antialiasing is preserved on offscreen layers.
-func paintCanvasOpaque(cv *Canvas, p *Painter, scale float32, w, h int, bg Color, fn func(cp *Painter)) {
+// It returns the minimum text frame whose cached glyph UVs were emitted into
+// the canvas.
+func paintCanvasOpaque(cv *Canvas, p *Painter, scale float32, w, h int, bg Color, fn func(cp *Painter)) uint64 {
 	s := cv.img.Scene
 	sc := bg.scene()
 	s.Reset(cv.img.W, cv.img.H, sc)
@@ -170,20 +180,22 @@ func paintCanvasOpaque(cv *Canvas, p *Painter, scale float32, w, h int, bg Color
 	var underBuf [1]opaqueBox
 	underBuf[0] = opaqueBox{r: everywhere, opaque: true}
 	cp := &Painter{
-		rt:      p.rt,
-		s:       s,
-		scale:   scale,
-		opacity: 1,
-		clip:    part,
-		theme:   p.theme,
-		opaque:  true,
-		under:   underBuf[:1],
+		rt:            p.rt,
+		s:             s,
+		scale:         scale,
+		opacity:       1,
+		clip:          part,
+		theme:         p.theme,
+		opaque:        true,
+		under:         underBuf[:1],
+		minGlyphFrame: p.rt.text.Frame(),
 	}
 	if s.Drawn != (image.Point{}) {
 		cp.Clip(part, 0, func() { fn(cp) })
 	} else {
 		fn(cp)
 	}
+	return cp.minGlyphFrame
 }
 
 func (kl keptLayer) draw(cv *Canvas, p *Painter, scale float32, w, h int, ox, oy float32, view Rect, fn func(cp *Painter)) bool {
@@ -202,9 +214,13 @@ func (kl keptLayer) draw(cv *Canvas, p *Painter, scale float32, w, h int, ox, oy
 		c.paintedFrame >= p.rt.lookFrame
 	if c.painted && !c.hadAnim &&
 		c.w == w && c.h == h && c.scale == scale &&
-		c.atlasGen == atlasGen && c.theme == th && c.textParams == tp &&
+		c.atlasGen == atlasGen && p.rt.text.EvictFrame() <= c.paintedTextFrame &&
+		c.theme == th && c.textParams == tp &&
 		c.opaqueBG == kl.opaqueBG &&
 		(verHit || repaintHit) {
+		if c.paintedTextFrame < p.minGlyphFrame {
+			p.minGlyphFrame = c.paintedTextFrame
+		}
 		return true
 	}
 	last := cv.img.Scene
@@ -213,10 +229,14 @@ func (kl keptLayer) draw(cv *Canvas, p *Painter, scale float32, w, h int, ox, oy
 	savedFull, savedRate := p.rt.repaintFull, p.rt.repaintRate
 	p.rt.animating, p.rt.repainting, p.rt.repaintAt = false, false, time.Time{}
 	p.rt.repaintFull, p.rt.repaintRate = false, 0
+	var minGlyphFrame uint64
 	if kl.opaqueBG.A == 255 {
-		paintCanvasOpaque(cv, p, scale, w, h, kl.opaqueBG, fn)
+		minGlyphFrame = paintCanvasOpaque(cv, p, scale, w, h, kl.opaqueBG, fn)
 	} else {
-		cv.paint(p, scale, w, h, fn)
+		minGlyphFrame = cv.paint(p, scale, w, h, fn)
+	}
+	if minGlyphFrame < p.minGlyphFrame {
+		p.minGlyphFrame = minGlyphFrame
 	}
 	hadAnim := p.rt.animating || p.rt.repainting || !p.rt.repaintAt.IsZero() || p.rt.text.Full()
 	if savedAnim {
@@ -245,6 +265,7 @@ func (kl keptLayer) draw(cv *Canvas, p *Painter, scale float32, w, h int, ox, oy
 	}
 	c.hasVer, c.ver, c.builtFrame, c.paintedFrame = kl.hasVer, kl.ver, p.rt.frame, p.rt.paintFrames
 	c.w, c.h, c.ox, c.oy, c.view, c.scale, c.atlasGen = w, h, ox, oy, view, scale, atlasGen
+	c.paintedTextFrame = minGlyphFrame
 	c.theme, c.textParams, c.opaqueBG, c.hadAnim, c.painted = th, tp, kl.opaqueBG, hadAnim, true
 	return false
 }

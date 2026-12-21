@@ -51,6 +51,21 @@ type numberGlyph struct {
 	usable  bool
 }
 
+// usesAnyFont reports whether n holds a reference to any font in dead.
+func (n *numberFont) usesAnyFont(dead map[*Font]struct{}) bool {
+	if n == nil {
+		return false
+	}
+	for i := range n.glyphs {
+		if f := n.glyphs[i].font; f != nil {
+			if _, ok := dead[f]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // numberPair is what is known of the first of two characters side by side,
 // whose advance has their kerning in it. usable tells that they are their two
 // glyphs alone.

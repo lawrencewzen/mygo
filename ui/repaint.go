@@ -123,7 +123,8 @@ func sceneData(s *scene.Scene) int {
 func (rt *engine) repaintParts() bool {
 	s := &rt.scene
 	if rt.untracked || len(rt.drawn) == 0 || rt.insp.open || rt.drag != nil || rt.noParts ||
-		sceneData(s) > 2*rt.partsBase+partsGrowth || atlasGenerations(s) != rt.atlases || rt.transient {
+		sceneData(s) > 2*rt.partsBase+partsGrowth || atlasGenerations(s) != rt.atlases ||
+		rt.text.EvictFrame() > rt.paintedTextFrame || rt.transient {
 		return false
 	}
 	rt.painting = true

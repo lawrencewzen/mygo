@@ -38,14 +38,15 @@ type retainedEntry struct {
 	hit         bool   // true when the current frame skipped buildFn/layout/paint
 
 	// Cache key captured on the last MISS frame.
-	rev        uint64
-	w, h       float32
-	scale      float32
-	opaqueBG   Color
-	theme      Theme
-	atlasGen   uint64
-	textGen    uint64
-	textParams scene.TextParams
+	rev              uint64
+	w, h             float32
+	scale            float32
+	opaqueBG         Color
+	theme            Theme
+	atlasGen         uint64
+	paintedTextFrame uint64
+	textGen          uint64
+	textParams       scene.TextParams
 
 	// Geometry and cached offscreen canvas.
 	canvas        *Canvas
@@ -113,6 +114,13 @@ func (rk *retainedKeeper) passThrough() bool {
 	return rk.entry != nil && rk.entry.hasHole
 }
 
+func (rk *retainedKeeper) regionInfo(e *node) (uint64, uint64, bool) {
+	if rk.entry != nil && rk.entry.id != 0 {
+		return rk.entry.id, rk.entry.rev, true
+	}
+	return 0, 0, false
+}
+
 func (rk *retainedKeeper) area(e *node) Rect {
 	if rk.entry != nil && rk.entry.opaqueBG.A == 255 {
 		a := Rect{e.x, e.y, e.w, e.h}
@@ -140,8 +148,21 @@ func (rk *retainedKeeper) draw(cv *Canvas, p *Painter, scale float32, w, h int, 
 	if rk.hit && entry != nil && entry.valid && entry.canvas == cv && cv.cache != nil && cv.cache.painted {
 		cc := cv.cache
 		if cc.w == w && cc.h == h && cc.scale == scale {
-			// Cache hit: skip cv.paint, scene diff, and GPU re-upload; the caller
-			// emits a single OpImage quad referencing the existing canvas texture.
+			if p.rt.text.EvictFrame() <= entry.paintedTextFrame {
+				if entry.paintedTextFrame < p.minGlyphFrame {
+					p.minGlyphFrame = entry.paintedTextFrame
+				}
+				// Cache hit: skip cv.paint, scene diff, and GPU re-upload; the caller
+				// emits a single OpImage quad referencing the existing canvas texture.
+				return true
+			}
+			// Atlas evicted a glyph referenced by this layer after build-time
+			// canHitRetainedLayer passed. On HIT e.first == nil, so painting now
+			// would overwrite the texture with an empty box; invalidate and
+			// schedule a full rebuild next frame instead.
+			entry.valid = false
+			p.rt.dirtyRetainedLayer(entry.id)
+			p.rt.animating = true
 			return true
 		}
 		// Dimensions or scale diverged (e.g. ancestor transform scaling):
@@ -159,6 +180,12 @@ func (rk *retainedKeeper) draw(cv *Canvas, p *Painter, scale float32, w, h int, 
 		entry.canvas = cv
 		// Preserve build-time animation flags (e.g. Transition / Spring).
 		entry.hadAnim = entry.hadAnim || (cv.cache != nil && cv.cache.hadAnim)
+		if cv.cache != nil {
+			entry.paintedTextFrame = cv.cache.paintedTextFrame
+			if entry.paintedTextFrame < p.minGlyphFrame {
+				p.minGlyphFrame = entry.paintedTextFrame
+			}
+		}
 		if p.owner != nil {
 			entry.lastX, entry.lastY = p.owner.x, p.owner.y
 		}
@@ -415,6 +442,9 @@ func (rt *engine) canHitRetainedLayer(entry *retainedEntry, e *node, spec LayerS
 		return false
 	}
 	if entry.atlasGen != rt.text.AtlasGen() || entry.textGen != rt.gen || entry.textParams != rt.text.TextParams() {
+		return false
+	}
+	if rt.text.EvictFrame() > entry.paintedTextFrame {
 		return false
 	}
 	if th != nil && entry.theme != *th {

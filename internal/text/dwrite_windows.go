@@ -400,7 +400,7 @@ type dwrite struct {
 	hanRead bool
 
 	exists  map[string]bool // whether the system has a family
-	formats map[formatKey]uintptr
+	formats lruMap[formatKey, uintptr]
 	// fallbacks are the font fallbacks of family lists, 0 for a list of
 	// one family.
 	fallbacks map[string]uintptr
@@ -418,7 +418,7 @@ type dwrite struct {
 	textSeed  maphash.Seed
 	frame     uint64
 	thin      map[uintptr]bool // whether a font face is too thin for antialiasing
-	modes     map[dwriteModeKey][2]uintptr
+	modes     lruMap[dwriteModeKey, [2]uintptr]
 
 	// The system's settings for text (settings): its rendering parameters,
 	// the correction renderers apply, whether it smooths fonts with
@@ -501,7 +501,7 @@ func newDWrite() (*dwrite, error) {
 	}
 	e := &dwrite{
 		exists:    map[string]bool{},
-		formats:   map[formatKey]uintptr{},
+		formats:   newLRUMap[formatKey, uintptr](512),
 		fallbacks: map[string]uintptr{},
 		faces:     map[faceKey]uintptr{},
 		fonts:     map[fontKey]*Font{},
@@ -510,6 +510,7 @@ func newDWrite() (*dwrite, error) {
 		wrapFonts: map[formatKey]*wrapFont{},
 		textSeed:  maphash.MakeSeed(),
 		thin:      map[uintptr]bool{},
+		modes:     newLRUMap[dwriteModeKey, [2]uintptr](512),
 		aliases:   map[string]string{},
 	}
 	hr, _, _ := procDWriteCreate.Call(factoryTypeShared, uintptr(unsafe.Pointer(&iidIDWriteFactory)), uintptr(unsafe.Pointer(&e.factory)))
@@ -667,14 +668,8 @@ func (e *dwrite) localeName(lang string) []uint16 {
 func (e *dwrite) format(style Style) uintptr {
 	family, custom := e.family(style.Family)
 	key := formatKey{style.Family, family, custom, style.weight(), style.Italic, style.FontSize(), style.Lang}
-	if f, ok := e.formats[key]; ok {
+	if f, ok := e.formats.get(key); ok {
 		return f
-	}
-	if len(e.formats) >= 256 {
-		for _, f := range e.formats {
-			release(f)
-		}
-		clear(e.formats)
 	}
 	name := utf16z(family)
 	var format uintptr
@@ -692,7 +687,9 @@ func (e *dwrite) format(style Style) uintptr {
 			release(f1)
 		}
 	}
-	e.formats[key] = format
+	if _, evicted, ok := e.formats.put(key, format); ok && evicted != 0 {
+		release(evicted)
+	}
 	return format
 }
 
@@ -801,6 +798,7 @@ func (e *dwrite) matchFace(coll uintptr, family string, weight int, italic bool)
 func (e *dwrite) fontOf(face uintptr, size float32, text, cell bool) *Font {
 	key := fontKey{face, size, text, cell}
 	if f, ok := e.fonts[key]; ok {
+		f.used = e.frame
 		return f
 	}
 	call(face, comAddRef)
@@ -809,7 +807,8 @@ func (e *dwrite) fontOf(face uintptr, size float32, text, cell bool) *Font {
 	em := size / float32(max(m.designUnitsPerEm, 1))
 	f := &Font{Size: size, Ascent: float32(m.ascent) * em, Descent: float32(m.descent) * em, LineGap: float32(m.lineGap) * em, native: face, thin: e.isThin(face), color: !text && isColor(face),
 		underlineTop: float32(m.underlinePosition) * em, underlineThick: float32(m.underlineThickness) * em,
-		strikeTop: float32(m.strikethroughPosition) * em, strikeThick: float32(m.strikethroughThickness) * em}
+		strikeTop: float32(m.strikethroughPosition) * em, strikeThick: float32(m.strikethroughThickness) * em,
+		used: e.frame}
 	if cell {
 		f.data = cellShifts{}
 	}
@@ -1452,7 +1451,7 @@ func (e *dwrite) mode(f *Font, scale float32) (mode, gridFit uintptr) {
 		return renderingModeAliased, gridFitModeDefault
 	}
 	key := dwriteModeKey{native: f.native, size: f.Size, scale: uint32(scale*256 + 0.5)}
-	if cached, ok := e.modes[key]; ok {
+	if cached, ok := e.modes.get(key); ok {
 		return cached[0], cached[1]
 	}
 	mode, gridFit = renderingModeNaturalSymmetric, gridFitModeDefault
@@ -1478,12 +1477,7 @@ func (e *dwrite) mode(f *Font, scale float32) (mode, gridFit uintptr) {
 		m = renderingModeNaturalSymmetric
 	}
 	mode, gridFit = uintptr(m), uintptr(g)
-	if e.modes == nil {
-		e.modes = make(map[dwriteModeKey][2]uintptr, 32)
-	} else if len(e.modes) >= 512 {
-		clear(e.modes)
-	}
-	e.modes[key] = [2]uintptr{mode, gridFit}
+	e.modes.put(key, [2]uintptr{mode, gridFit})
 	return mode, gridFit
 }
 
@@ -1498,9 +1492,12 @@ func (e *dwrite) positions(f *Font, scale float32, subpixel bool) (int, bool) {
 	case mode == renderingModeAliased || mode == renderingModeGDIClassic || mode == renderingModeGDINatural:
 		return 1, true
 	case subpixel && e.clearType:
-		return 6, true
+		if f.Size*scale >= 34 {
+			return 1, true
+		}
+		return 2, true
 	case mode == renderingModeNatural:
-		return 8, true
+		return 4, true
 	case mode == renderingModeDownsampled:
 		return 2, true
 	}
@@ -1935,12 +1932,13 @@ func (e *dwrite) register(data []byte, family string) error {
 	} else {
 		e.names = append(e.names, names...)
 	}
-	for k, f := range e.formats {
+	e.formats.deleteIf(func(k formatKey, f uintptr) bool {
 		if k.custom {
 			release(f)
-			delete(e.formats, k)
+			return true
 		}
-	}
+		return false
+	})
 	for k := range e.faces {
 		if k.custom {
 			delete(e.faces, k)
@@ -2214,14 +2212,70 @@ func (e *dwrite) forgetFonts() {
 	clear(e.wholes)
 	clear(e.wrapFonts)
 	clear(e.thin)
-	clear(e.modes)
+	e.modes.clear()
 	e.dropScratch()
 }
 
-// releaseFonts releases the faces of the Fonts nothing refers to.
-func (e *dwrite) releaseFonts() {
-	if e.releaseDead(release) {
-		clear(e.thin)
-		clear(e.modes)
+// evictFonts evicts the least-recently-used Fonts so at most keep remain.
+func (e *dwrite) evictFonts(keep int) []*Font {
+	if len(e.fonts) <= keep {
+		return nil
 	}
+	type entry struct {
+		key  fontKey
+		font *Font
+	}
+	all := make([]entry, 0, len(e.fonts))
+	for k, f := range e.fonts {
+		all = append(all, entry{k, f})
+	}
+	slices.SortFunc(all, func(a, b entry) int {
+		if a.font.used < b.font.used {
+			return -1
+		}
+		if a.font.used > b.font.used {
+			return 1
+		}
+		return 0
+	})
+	drop := len(all) - keep
+	dead := make(map[*Font]struct{}, drop)
+	evicted := make([]*Font, 0, drop)
+	for i := range drop {
+		delete(e.fonts, all[i].key)
+		dead[all[i].font] = struct{}{}
+		evicted = append(evicted, all[i].font)
+	}
+	for k, n := range e.numbers {
+		if n.usesAnyFont(dead) {
+			delete(e.numbers, k)
+		}
+	}
+	for k, w := range e.wholes {
+		if w != nil && w.whole != nil {
+			if _, ok := dead[w.whole.font]; ok {
+				delete(e.wholes, k)
+			}
+		}
+	}
+	e.dropScratch()
+	return evicted
+}
+
+// releaseFonts releases the faces of the Fonts nothing refers to, removing
+// only those handles from thin and modes instead of clearing the caches.
+func (e *dwrite) releaseFonts() {
+	dead := e.releaseDeadHandles(release)
+	if len(dead) == 0 {
+		return
+	}
+	set := make(map[uintptr]struct{}, len(dead))
+	for _, h := range dead {
+		set[h] = struct{}{}
+		delete(e.thin, h)
+	}
+	e.modes.deleteIf(func(k dwriteModeKey, _ [2]uintptr) bool {
+		_, ok := set[k.native]
+		return ok
+	})
 }

@@ -176,6 +176,19 @@ func (s *System) MaskFull() bool {
 // atlas is reset or repacked (invalidating cached glyph UV coordinates).
 func (s *System) AtlasGen() uint64 { return s.atlasGen.Load() }
 
+// Frame returns the current frame counter (incremented by EndFrame).
+func (s *System) Frame() uint64 { return s.frameAtomic.Load() }
+
+// EvictFrame returns 1 + the highest last-used frame of any glyph evicted
+// in-place without bumping AtlasGen (0 if none has been evicted yet).
+func (s *System) EvictFrame() uint64 { return s.evictFrame.Load() }
+
+// minGlyphEvictAge is the minimum age in frames before a glyph may be
+// recycled in-place without bumping AtlasGen. ui/paint.go rebuilds any
+// cachedGlyphs older than 32 frames, guaranteeing no active frame scene
+// ever references a glyph older than minGlyphEvictAge.
+const minGlyphEvictAge = 64
+
 func (s *System) MakeRoom() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -235,11 +248,11 @@ func (s *System) makeRoom(color bool, want int, size image.Point, grow bool) {
 		rects[i] = image.Rect(int(e.X), int(e.Y), int(e.X)+int(e.W), int(e.Y)+int(e.H))
 		need += (int(e.W) + 1) * (int(e.H) + 1)
 	}
-	// Shelves waste room: keep the atlas at most half full.
+	// Shelves waste room: keep the atlas comfortably below full (66% max).
 	if grow {
 		a.Grow()
 	}
-	for (need*2 > a.W*a.H || size.X > a.W || size.Y > a.H) && a.Grow() {
+	for (need*3 > a.W*a.H*2 || size.X > a.W || size.Y > a.H) && a.Grow() {
 	}
 	pos, ok := a.Repack(rects)
 	if !ok {
@@ -361,6 +374,9 @@ func (s *System) glyphLocked(f *Font, id uint32, scale, x float32, shade Shade, 
 		}
 	}
 	e.used = s.frame
+	if f != nil {
+		f.used = s.frame
+	}
 	g := e.GlyphImage
 	g.Left += carry
 	return g
@@ -476,8 +492,12 @@ func (s *System) TextParams() scene.TextParams {
 	return p
 }
 
-// alloc finds lasting room in an atlas, or records that it is full.
-const minColorAtlasSize = 512
+// alloc finds lasting room in an atlas, recycling stale glyphs in-place
+// before falling back to MakeRoom/Repack.
+const (
+	minColorAtlasSize = 1024
+	minMaskAtlasSize  = 512
+)
 
 func (s *System) alloc(color bool, w, h int) (int, int, bool) {
 	a := s.MaskAtlas
@@ -485,22 +505,98 @@ func (s *System) alloc(color bool, w, h int) (int, int, bool) {
 		a = s.ColorAtlas
 	}
 	// The first bitmap can size an empty atlas without invalidating any
-	// glyphs already painted. In particular, the color atlas starts with
-	// one transparent texel and jumps straight to minColorAtlasSize on
-	// first use to avoid cascading MakeRoom stalls during cold scrolling.
+	// glyphs already painted. Jump straight to the initial target size in
+	// a single allocation to avoid cascading MakeRoom stalls during cold start.
 	if a.Version() == 0 {
 		minW, minH := w+1, h+1
 		if color {
 			minW, minH = max(minW, minColorAtlasSize), max(minH, minColorAtlasSize)
+		} else {
+			minW, minH = max(minW, minMaskAtlasSize), max(minH, minMaskAtlasSize)
 		}
-		for (minW > a.W || minH > a.H) && a.Grow() {
-		}
+		a.GrowTo(minW, minH)
 	}
 	if x, y, ok := a.Alloc(w, h); ok {
 		return x, y, true
 	}
+	// Try recycling stale glyphs/runs/masks into the deferred free queue
+	// without bumping AtlasGen or triggering a full 64MB Repack.
+	// Slots freed this frame become reusable after 2 AdvanceFrame() calls;
+	// meanwhile, immediately retry if existing promoted free slots are available.
+	wantArea := max((w+1)*(h+1)*8, a.W*a.H/16)
+	if s.evictOldGlyphs(color, a, wantArea) {
+		if x, y, ok := a.Alloc(w, h); ok {
+			return x, y, true
+		}
+	}
 	s.leftOut(color, w, h)
 	return 0, 0, false
+}
+
+// evictOldGlyphs frees lasting atlas slots unused for at least minGlyphEvictAge
+// frames into the atlas's deferred free queue and monotonically advances
+// evictFrame so repaintParts/CacheVersion/cachedGlyphs never sample overwritten UVs.
+func (s *System) evictOldGlyphs(color bool, a *scene.Atlas, wantArea int) bool {
+	if s.frame < minGlyphEvictAge {
+		return false
+	}
+	cutoff := s.frame - minGlyphEvictAge
+	freed := 0
+	var maxUsed uint64
+	evict := func(e *atlasEntry) bool {
+		if !e.OK || e.used > cutoff {
+			return false
+		}
+		a.Free(int(e.X), int(e.Y), int(e.W), int(e.H))
+		freed += (int(e.W) + 1) * (int(e.H) + 1)
+		if e.used > maxUsed {
+			maxUsed = e.used
+		}
+		return true
+	}
+	for k, e := range s.glyphs {
+		if e.inColor() == color && evict(e) {
+			delete(s.glyphs, k)
+			if freed >= wantArea {
+				break
+			}
+		}
+	}
+	if freed < wantArea {
+		for k, e := range s.runs {
+			if e.inColor() == color && evict(e) {
+				delete(s.runs, k)
+				if freed >= wantArea {
+					break
+				}
+			}
+		}
+	}
+	if !color && freed < wantArea {
+		for k, e := range s.masks {
+			if evict(e) {
+				delete(s.masks, k)
+				if freed >= wantArea {
+					break
+				}
+			}
+		}
+	}
+	if freed == 0 {
+		return false
+	}
+	s.bumpEvictFrame(maxUsed)
+	return true
+}
+
+func (s *System) bumpEvictFrame(maxUsed uint64) {
+	nextEvict := maxUsed + 1
+	for {
+		cur := s.evictFrame.Load()
+		if cur >= nextEvict || s.evictFrame.CompareAndSwap(cur, nextEvict) {
+			break
+		}
+	}
 }
 
 func (s *System) leftOut(color bool, w, h int) {

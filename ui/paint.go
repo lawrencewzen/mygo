@@ -55,6 +55,11 @@ type Painter struct {
 	// stays where the element is, so the copy's hole tells nothing of how
 	// opaque the page shows.
 	copying bool
+	// minGlyphFrame tracks the oldest text.System frame whose cached glyph UV
+	// coordinates were emitted into this painter's scene (initialized to
+	// rt.text.Frame() and lowered whenever a cachedGlyphs chunk or keptLayer
+	// hits), so EvictFrame() checks cannot miss in-place evictions.
+	minGlyphFrame uint64
 }
 
 // opaqueBox is the box of a background an element painted, and how many
@@ -102,7 +107,7 @@ func (rt *engine) paint(root *node, w, h, scale float32) {
 		// Under all the window paints, as what it drags.
 		under = append(under, opaqueBox{r: Rect{0, 0, w, h}, opaque: true})
 	}
-	rt.painter = Painter{rt: rt, s: s, scale: scale, opacity: 1, clip: Rect{0, 0, w, h}, opaque: opaque, under: under, holes: rt.holes[:0]}
+	rt.painter = Painter{rt: rt, s: s, scale: scale, opacity: 1, clip: Rect{0, 0, w, h}, opaque: opaque, under: under, holes: rt.holes[:0], minGlyphFrame: rt.text.Frame()}
 	p := &rt.painter
 	uses, opened := rt.text.TransientUses(), rt.paths.spill.opened
 	rt.partTransient, rt.paths.spill.inParts = 0, 0
@@ -120,6 +125,7 @@ func (rt *engine) paint(root *node, w, h, scale float32) {
 	rt.under, rt.holes = p.under[:0], p.holes[:0] // kept for the next frame's
 	rt.partsBase = sceneData(s)
 	rt.atlases = atlasGenerations(s)
+	rt.paintedTextFrame = p.minGlyphFrame
 	// Layers of paths drawn on the CPU (pathSpill) outside the parts are
 	// reused as the parts are painted again, as masks of the transient
 	// room are.
@@ -248,15 +254,42 @@ func (e *node) ringMargin() float32 {
 // across a container; the debug overlay, over margins; exit transitions'
 // copies; and color and shadow transitions, which note the frames they
 // paint in.
+func (e *node) ownNoCull() bool {
+	return e.effect != nil || e.effectiveBlur() > 0 ||
+		e.flags&(flagDividers|flagDebug) != 0 || e.ghosts || e.leaving != 0 || e.st.trec != nil
+}
+
+// inlineChildrenContained reports whether every inline child of a paragraph
+// lies within vis without its own transform or non-inline noCull reason, so
+// the paragraph can safely participate in viewport culling.
+func (e *node) inlineChildrenContained(vis Rect, world scene.Affine) bool {
+	for ch := e.first; ch != nil; ch = ch.next {
+		if ch.ownNoCull() || ch.poseSet || ch.world != world {
+			return false
+		}
+		if !ch.hidden && ch.flags&flagInvisible == 0 && len(ch.frags) > 0 {
+			cvis := ch.visualRect(Rect{ch.x, ch.y, ch.w, ch.h})
+			if cvis.X < vis.X-1 || cvis.Y < vis.Y-1 || cvis.X+cvis.W > vis.X+vis.W+1 || cvis.Y+cvis.H > vis.Y+vis.H+1 {
+				return false
+			}
+		}
+		if ch.first != nil && !ch.inlineChildrenContained(vis, world) {
+			return false
+		}
+	}
+	return true
+}
+
 func (e *node) setInk(vis Rect) {
 	m := e.shadowMargin() + e.ringMargin()
 	ink := [4]float32{vis.X - m, vis.Y - m, vis.X + vis.W + m, vis.Y + vis.H + m}
-	no := e.isInline() || e.kind == kindText && e.first != nil || e.effect != nil || e.effectiveBlur() > 0 ||
-		e.flags&(flagDividers|flagDebug) != 0 || e.ghosts || e.leaving != 0 || e.st.trec != nil
+	inlineParagraph := e.kind == kindText && e.first != nil && !e.isInline()
+	inlineCullOK := inlineParagraph && e.inlineChildrenContained(vis, e.world)
+	no := e.isInline() || (inlineParagraph && !inlineCullOK) || e.ownNoCull()
 	clipped := e.flags&flagClip == flagClip || e.flags&(flagScrollX|flagScrollY) != 0
 	for ch := e.first; ch != nil; ch = ch.next {
 		ink = [4]float32{min(ink[0], ch.ink[0]), min(ink[1], ch.ink[1]), max(ink[2], ch.ink[2]), max(ink[3], ch.ink[3])}
-		if !clipped {
+		if !clipped && !inlineCullOK {
 			no = no || ch.noCull
 		}
 	}
@@ -336,7 +369,17 @@ func (p *Painter) element(e *node) {
 			return
 		}
 	}
-	if p.paintEffect(e) {
+	if e.cache != nil && !e.effecting {
+		if s, start, ok := p.paintRegionStart(e); ok {
+			if p.paintEffect(e) {
+				paintRegionEnd(s, start)
+				return
+			}
+			defer paintRegionEnd(s, start)
+		} else if p.paintEffect(e) {
+			return
+		}
+	} else if p.paintEffect(e) {
 		return
 	}
 	// Faded with what is inside it, it paints as a group (paintGroup), or
@@ -1046,57 +1089,62 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 	s := gs.scale
 	opaque := p.opaque && !moves
 	atlasGen := sys.AtlasGen()
+	evictFrame := sys.EvictFrame()
+	curFrame := sys.Frame()
 	var spanColorHash uint64
 	if sp != nil && p.owner != nil && p.owner.spans != nil {
 		spanColorHash = p.owner.spans.colorHash
 	}
+	// Support cachedGlyphs for:
+	// - BaselineShift / mark-positioned glyphs (via per-glyph dy shifts)
+	// - Horizontal overflow / NoWrap() wide code blocks (clip-filtered on emit)
+	// - >64 line text blocks (lazy 64-line chunked caching)
+	// - Paragraphs with inline children (links/file refs/footnotes)
 	canCache := !moves && !p.transform.Set && p.owner != nil && p.owner.text != nil &&
 		p.inline != nil && p.inline.st == p.owner && p.inline.tl == l &&
 		p.owner.text.gen == p.rt.gen &&
-		p.opacity > 0 && len(l.Lines) <= 64 &&
-		(sp == nil || p.owner.spans != nil && len(p.owner.spans.inline) == 0) &&
-		(!clips || (x >= p.clip.X && x+l.Width <= p.clip.X+p.clip.W))
+		p.opacity > 0 && len(l.Lines) > 0 &&
+		(sp == nil || p.owner.spans != nil)
+	nChunks := (len(l.Lines) + cachedGlyphChunkLines - 1) / cachedGlyphChunkLines
+	clipLeft := p.clip.X * s
+	clipRight := (p.clip.X + p.clip.W) * s
+	var cg *cachedGlyphs
 	if canCache {
-		if cg := p.owner.text.glyphs; cg != nil && cg.layout == l && cg.textGen == p.owner.text.gen &&
+		cg = p.owner.text.glyphs
+		if cg == nil {
+			cg = &cachedGlyphs{}
+			p.owner.text.glyphs = cg
+		}
+		keyMatch := cg.layout == l && cg.textGen == p.owner.text.gen &&
 			cg.atlasGen == atlasGen && cg.scale == s && cg.x == x && cg.dx == gs.dx &&
 			cg.color == color && cg.opacity == p.opacity && cg.opaque == opaque &&
-			cg.spanKey == l.Params.Spans && cg.spanColorHash == spanColorHash {
-			start := int32(len(p.s.Glyphs))
-			for li := range cg.lines {
-				cl := &cg.lines[li]
-				if clips && (y+cl.y > p.clip.Y+p.clip.H || y+cl.y+cl.height < p.clip.Y) {
-					continue
-				}
-				if cl.end > cl.start {
-					deltaY := sys.Baseline((y+cl.baseline)*s+gs.dy) - cl.baseY
-					dst := p.s.Glyphs
-					n := len(dst)
-					need := cl.end - cl.start
-					if cap(dst)-n < need {
-						grown := make([]scene.Glyph, n, max(2*cap(dst), n+need))
-						copy(grown, dst)
-						dst = grown
-					}
-					dst = dst[:n+need]
-					copy(dst[n:], cg.glyphs[cl.start:cl.end])
-					if deltaY != 0 {
-						for k := n; k < len(dst); k++ {
-							dst[k].Y += deltaY
-						}
-					}
-					p.s.Glyphs = dst
-				}
-				if sp != nil {
-					sp.lines(p, l, li, x, y, color, deco)
-				}
-				if deco.underline || deco.strike {
-					p.decorations(l, li, 0, len(l.Lines[li].Glyphs), x, y, deco, color)
-				}
+			cg.spanKey == l.Params.Spans && cg.spanColorHash == spanColorHash &&
+			len(cg.chunks) == nChunks
+		if !keyMatch {
+			cg.layout = l
+			cg.textGen = p.owner.text.gen
+			cg.atlasGen = atlasGen
+			cg.scale = s
+			cg.x = x
+			cg.dx = gs.dx
+			cg.color = color
+			cg.opacity = p.opacity
+			cg.opaque = opaque
+			cg.spanKey = l.Params.Spans
+			cg.spanColorHash = spanColorHash
+			if cap(cg.chunks) < nChunks {
+				cg.chunks = make([]cachedGlyphChunk, nChunks)
+			} else {
+				cg.chunks = cg.chunks[:nChunks]
 			}
-			if end := int32(len(p.s.Glyphs)); end > start {
-				gs.add(p, scene.Op{Kind: scene.OpGlyphs, Start: start, End: end})
+			for i := range cg.chunks {
+				ch := &cg.chunks[i]
+				ch.built = false
+				ch.builtFrame = 0
+				ch.glyphs = ch.glyphs[:0]
+				ch.shifts = ch.shifts[:0]
+				ch.lines = ch.lines[:0]
 			}
-			return
 		}
 	}
 	start := int32(len(p.s.Glyphs))
@@ -1110,126 +1158,261 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 	reqs := p.rt.glyphReqs[:0]
 	imgs := p.rt.glyphImgs[:0]
 	vis := p.rt.glyphVis[:0]
-	var buildCG *cachedGlyphs
-	if canCache {
-		buildCG = p.owner.text.glyphs
-		if buildCG == nil {
-			buildCG = &cachedGlyphs{}
-		}
-		buildCG.layout = nil
-		buildCG.glyphs = buildCG.glyphs[:0]
-		if cap(buildCG.lines) < len(l.Lines) {
-			buildCG.lines = make([]cachedGlyphLine, len(l.Lines))
-		} else {
-			buildCG.lines = buildCG.lines[:len(l.Lines)]
-		}
-		buildCG.textGen = p.owner.text.gen
-		buildCG.atlasGen = atlasGen
-		buildCG.scale = s
-		buildCG.x = x
-		buildCG.dx = gs.dx
-		buildCG.color = color
-		buildCG.opacity = p.opacity
-		buildCG.opaque = opaque
-		buildCG.spanKey = l.Params.Spans
-		buildCG.spanColorHash = spanColorHash
-	}
-	for li := range l.Lines {
-		line := &l.Lines[li]
-		lineVis := !clips || !(y+line.Y > p.clip.Y+p.clip.H || y+line.Y+line.Height < p.clip.Y)
-		if !lineVis && buildCG == nil {
+	for ci := range nChunks {
+		cStart := ci * cachedGlyphChunkLines
+		cEnd := min(cStart+cachedGlyphChunkLines, len(l.Lines))
+		if clips && (y+l.Lines[cStart].Y > p.clip.Y+p.clip.H || y+l.Lines[cEnd-1].Y+l.Lines[cEnd-1].Height < p.clip.Y) {
 			continue
 		}
-		baseline := sys.Baseline((y+line.Baseline)*s + gs.dy)
-		reqs = reqs[:0]
-		vis = vis[:0]
-		spanCur := 0
-		for giIdx := range line.Glyphs {
-			g := &line.Glyphs[giIdx]
-			pen := (x+g.X)*s + gs.dx
-			if g.Object || (buildCG == nil && clips && (pen > (p.clip.X+p.clip.W)*s || pen+(g.Advance+g.Size)*s < p.clip.X*s)) {
-				continue
-			}
-			glyphColor, glyphShade := color, shade
-			if sp != nil {
-				if glyphColor = sp.color(sp.atCursor(g.Cluster, &spanCur), color); glyphColor != color {
-					if glyphColor.A == 0 {
-						continue // faded out, or hidden: its advance stays
+		if cg != nil {
+			chunk := &cg.chunks[ci]
+			if chunk.built && chunk.builtFrame >= evictFrame && curFrame-chunk.builtFrame < 32 {
+				if chunk.builtFrame < p.minGlyphFrame {
+					p.minGlyphFrame = chunk.builtFrame
+				}
+				for offset := range chunk.lines {
+					li := cStart + offset
+					cl := &chunk.lines[offset]
+					if clips && (y+cl.y > p.clip.Y+p.clip.H || y+cl.y+cl.height < p.clip.Y) {
+						continue
 					}
-					glyphShade = text.ShadeOf(glyphColor.R, glyphColor.G, glyphColor.B)
+					if cl.end > cl.start && (!clips || (cl.maxX >= clipLeft && cl.minX <= clipRight)) {
+						deltaY := sys.Baseline((y+cl.baseline)*s+gs.dy) - cl.baseY
+						needShifts := cl.shiftEnd > cl.shiftStart && (y != chunk.builtY || gs.dy != chunk.builtDY)
+						fullH := !clips || (cl.minX >= clipLeft && cl.maxX <= clipRight)
+						if fullH {
+							dst := p.s.Glyphs
+							n := len(dst)
+							need := cl.end - cl.start
+							if cap(dst)-n < need {
+								grown := make([]scene.Glyph, n, max(2*cap(dst), n+need))
+								copy(grown, dst)
+								dst = grown
+							}
+							dst = dst[:n+need]
+							copy(dst[n:], chunk.glyphs[cl.start:cl.end])
+							if deltaY != 0 {
+								for k := n; k < len(dst); k++ {
+									dst[k].Y += deltaY
+								}
+							}
+							if needShifts {
+								for _, sh := range chunk.shifts[cl.shiftStart:cl.shiftEnd] {
+									newGB := sys.Baseline((y+sh.gY)*s + gs.dy)
+									dst[n+sh.idx].Y += (newGB - sh.baseY) - deltaY
+								}
+							}
+							p.s.Glyphs = dst
+						} else {
+							src := chunk.glyphs[cl.start:cl.end]
+							shPos := cl.shiftStart
+							for idx := range src {
+								g := src[idx]
+								if g.X > clipRight || g.X+g.W < clipLeft {
+									if needShifts && shPos < cl.shiftEnd && chunk.shifts[shPos].idx == idx {
+										shPos++
+									}
+									continue
+								}
+								g.Y += deltaY
+								if needShifts && shPos < cl.shiftEnd && chunk.shifts[shPos].idx == idx {
+									sh := chunk.shifts[shPos]
+									shPos++
+									newGB := sys.Baseline((y+sh.gY)*s + gs.dy)
+									g.Y += (newGB - sh.baseY) - deltaY
+								}
+								p.s.Glyphs = append(p.s.Glyphs, g)
+							}
+						}
+					}
+					if sp != nil {
+						sp.lines(p, l, li, x, y, color, deco)
+					}
+					if deco.underline || deco.strike {
+						p.decorations(l, li, 0, len(l.Lines[li].Glyphs), x, y, deco, color)
+					}
 				}
-			}
-			reqs = append(reqs, text.GlyphQuery{Font: g.Font, ID: g.ID, Scale: s, X: pen, Shade: glyphShade, Opaque: opaque})
-			vis = append(vis, glyphPaintInfo{idx: giIdx, pen: pen, color: glyphColor, shade: glyphShade})
-		}
-		imgs = sys.Glyphs(reqs, imgs[:0])
-		lineStart, wideStart := len(p.s.Glyphs), len(p.s.Wide)
-		for k := range vis {
-			gi := imgs[k]
-			if !gi.OK {
 				continue
 			}
-			info := vis[k]
-			g := line.Glyphs[info.idx]
-			pen := info.pen
-			ix := float32(math.Floor(float64(pen)))
-			glyphColor := info.color.Alpha(p.opacity)
-			gb := glyphBaseline(sys, &g, line, y, baseline, gs)
-			wide := p.glyphWide(glyphColor)
-			if buildCG != nil && (wide != 0 || g.Y != line.Baseline) {
-				buildCG = nil
+		}
+		var buildChunk *cachedGlyphChunk
+		if cg != nil {
+			buildChunk = &cg.chunks[ci]
+			buildChunk.built = false
+			buildChunk.glyphs = buildChunk.glyphs[:0]
+			buildChunk.shifts = buildChunk.shifts[:0]
+			cLen := cEnd - cStart
+			if cap(buildChunk.lines) < cLen {
+				buildChunk.lines = make([]cachedGlyphLine, cLen)
+			} else {
+				buildChunk.lines = buildChunk.lines[:cLen]
+			}
+		}
+		var lineShifts []cachedGlyphShift
+		for li := cStart; li < cEnd; li++ {
+			line := &l.Lines[li]
+			lineVis := !clips || !(y+line.Y > p.clip.Y+p.clip.H || y+line.Y+line.Height < p.clip.Y)
+			if !lineVis && buildChunk == nil {
+				continue
+			}
+			if buildChunk != nil && len(line.Glyphs) > maxCachedLineGlyphs {
+				buildChunk = nil
 				if !lineVis {
-					break
+					continue
 				}
 			}
-			sg := scene.Glyph{
-				X: ix + gi.Left, Y: gb + gi.Top, W: float32(gi.W), H: float32(gi.H),
-				U: gi.X, V: gi.Y, UW: gi.W, VH: gi.H,
-				Transform: gs.inlineTransform(p, g.Cluster, moves),
-				Color:     glyphColor.scene(), Wide: wide, Colored: gi.Colored, Subpixel: gi.Subpixel, Thin: gi.Thin,
+			baseline := sys.Baseline((y+line.Baseline)*s + gs.dy)
+			reqs = reqs[:0]
+			vis = vis[:0]
+			spanCur := 0
+			for giIdx := range line.Glyphs {
+				g := &line.Glyphs[giIdx]
+				pen := (x+g.X)*s + gs.dx
+				if g.Object || (buildChunk == nil && clips && (pen > clipRight || pen+(g.Advance+g.Size)*s < clipLeft)) {
+					continue
+				}
+				glyphColor, glyphShade := color, shade
+				if sp != nil {
+					if glyphColor = sp.color(sp.atCursor(g.Cluster, &spanCur), color); glyphColor != color {
+						if glyphColor.A == 0 {
+							continue // faded out, or hidden: its advance stays
+						}
+						glyphShade = text.ShadeOf(glyphColor.R, glyphColor.G, glyphColor.B)
+					}
+				}
+				reqs = append(reqs, text.GlyphQuery{Font: g.Font, ID: g.ID, Scale: s, X: pen, Shade: glyphShade, Opaque: opaque})
+				vis = append(vis, glyphPaintInfo{idx: giIdx, pen: pen, color: glyphColor, shade: glyphShade})
+			}
+			imgs = sys.Glyphs(reqs, imgs[:0])
+			lineStart, wideStart := len(p.s.Glyphs), len(p.s.Wide)
+			lineShifts = lineShifts[:0]
+			okCount := 0
+			for k := range vis {
+				gi := imgs[k]
+				if !gi.OK {
+					continue
+				}
+				okCount++
+				info := vis[k]
+				g := line.Glyphs[info.idx]
+				pen := info.pen
+				ix := float32(math.Floor(float64(pen)))
+				glyphColor := info.color.Alpha(p.opacity)
+				gb := glyphBaseline(sys, &g, line, y, baseline, gs)
+				wide := p.glyphWide(glyphColor)
+				if buildChunk != nil && wide != 0 {
+					buildChunk = nil
+					if !lineVis {
+						break
+					}
+				}
+				if buildChunk != nil && g.Y != line.Baseline && run == nil {
+					lineShifts = append(lineShifts, cachedGlyphShift{
+						idx:   len(p.s.Glyphs) - lineStart,
+						gY:    g.Y,
+						baseY: gb,
+					})
+				}
+				sg := scene.Glyph{
+					X: ix + gi.Left, Y: gb + gi.Top, W: float32(gi.W), H: float32(gi.H),
+					U: gi.X, V: gi.Y, UW: gi.W, VH: gi.H,
+					Transform: gs.inlineTransform(p, g.Cluster, moves),
+					Color:     glyphColor.scene(), Wide: wide, Colored: gi.Colored, Subpixel: gi.Subpixel, Thin: gi.Thin,
+				}
+				if run != nil {
+					if buildChunk != nil && g.Y != line.Baseline {
+						lineShifts = append(lineShifts, cachedGlyphShift{
+							idx:   len(p.s.Glyphs) + len(run.glyphs) - lineStart,
+							gY:    g.Y,
+							baseY: gb,
+						})
+					}
+					run.add(p, g, gi, pen, sg, info.shade, gb)
+					continue
+				}
+				p.s.Glyphs = append(p.s.Glyphs, sg)
 			}
 			if run != nil {
-				run.add(p, g, gi, pen, sg, info.shade, gb)
-				continue
+				if lineVis || buildChunk != nil {
+					run.flush(p)
+				} else {
+					run.ids, run.pens, run.glyphs = run.ids[:0], run.pens[:0], run.glyphs[:0]
+				}
 			}
-			p.s.Glyphs = append(p.s.Glyphs, sg)
-		}
-		if run != nil {
-			if lineVis || buildCG != nil {
-				run.flush(p)
-			} else {
-				run.ids, run.pens, run.glyphs = run.ids[:0], run.pens[:0], run.glyphs[:0]
+			lineEnd := len(p.s.Glyphs)
+			if buildChunk != nil {
+				cgStart := len(buildChunk.glyphs)
+				minX, maxX := float32(math.MaxFloat32), float32(-math.MaxFloat32)
+				emitted := p.s.Glyphs[lineStart:lineEnd]
+				for idx := range emitted {
+					g := &emitted[idx]
+					minX = min(minX, g.X)
+					maxX = max(maxX, g.X+g.W)
+				}
+				if len(emitted) == 0 {
+					minX, maxX = 0, 0
+				}
+				buildChunk.glyphs = append(buildChunk.glyphs, emitted...)
+				shStart := len(buildChunk.shifts)
+				// When run coalescing merges glyphs into fewer scene.Glyphs,
+				// only keep shift indices when emitted glyphs stayed 1:1 with
+				// the non-empty (gi.OK) glyphs.
+				if run == nil {
+					buildChunk.shifts = append(buildChunk.shifts, lineShifts...)
+				} else if len(lineShifts) > 0 && len(emitted) > 0 {
+					if len(emitted) == okCount {
+						buildChunk.shifts = append(buildChunk.shifts, lineShifts...)
+					} else {
+						// Joined glyphs broke 1:1 index mapping; disable cache for this chunk.
+						buildChunk = nil
+					}
+				}
+				if buildChunk != nil {
+					buildChunk.lines[li-cStart] = cachedGlyphLine{
+						start:      cgStart,
+						end:        len(buildChunk.glyphs),
+						shiftStart: shStart,
+						shiftEnd:   len(buildChunk.shifts),
+						y:          line.Y,
+						height:     line.Height,
+						baseline:   line.Baseline,
+						baseY:      baseline,
+						minX:       minX,
+						maxX:       maxX,
+					}
+				}
+				if lineVis && clips && (minX < clipLeft || maxX > clipRight) {
+					kept := lineStart
+					for idx := lineStart; idx < lineEnd; idx++ {
+						g := p.s.Glyphs[idx]
+						if g.X > clipRight || g.X+g.W < clipLeft {
+							continue
+						}
+						p.s.Glyphs[kept] = g
+						kept++
+					}
+					p.s.Glyphs = p.s.Glyphs[:kept]
+				}
+			}
+			if !lineVis {
+				p.s.Glyphs = p.s.Glyphs[:lineStart]
+				p.s.Wide = p.s.Wide[:wideStart]
+			}
+			if lineVis {
+				if sp != nil {
+					sp.lines(p, l, li, x, y, color, deco)
+				}
+				if deco.underline || deco.strike {
+					p.decorations(l, li, 0, len(line.Glyphs), x, y, deco, color)
+				}
 			}
 		}
-		lineEnd := len(p.s.Glyphs)
-		if buildCG != nil {
-			cgStart := len(buildCG.glyphs)
-			buildCG.glyphs = append(buildCG.glyphs, p.s.Glyphs[lineStart:lineEnd]...)
-			buildCG.lines[li] = cachedGlyphLine{
-				start:    cgStart,
-				end:      len(buildCG.glyphs),
-				y:        line.Y,
-				height:   line.Height,
-				baseline: line.Baseline,
-				baseY:    baseline,
-			}
+		if buildChunk != nil && !sys.Full() {
+			buildChunk.built = true
+			buildChunk.builtFrame = curFrame
+			buildChunk.builtY = y
+			buildChunk.builtDY = gs.dy
 		}
-		if !lineVis {
-			p.s.Glyphs = p.s.Glyphs[:lineStart]
-			p.s.Wide = p.s.Wide[:wideStart]
-		}
-		if lineVis {
-			if sp != nil {
-				sp.lines(p, l, li, x, y, color, deco)
-			}
-			if deco.underline || deco.strike {
-				p.decorations(l, li, 0, len(line.Glyphs), x, y, deco, color)
-			}
-		}
-	}
-	if buildCG != nil && !sys.Full() {
-		buildCG.layout = l
-		p.owner.text.glyphs = buildCG
 	}
 	p.rt.glyphReqs, p.rt.glyphImgs, p.rt.glyphVis = reqs[:0], imgs[:0], vis[:0]
 	if end := int32(len(p.s.Glyphs)); end > start {

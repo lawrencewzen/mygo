@@ -535,8 +535,9 @@ type engine struct {
 	// the scene draws any.
 	drawn         []paintPart
 	untracked     bool
-	partsBase     int
-	atlases       [2]uint64
+	partsBase        int
+	atlases          [2]uint64
+	paintedTextFrame uint64
 	partTransient uint64
 	transient     bool
 	partOps       []scene.Op

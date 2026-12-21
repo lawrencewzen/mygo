@@ -355,11 +355,37 @@ func keepBox(e *node, w, h float32, start uint64) {
 // lays out its text at once where it is the same; one whose text changed
 // asks the text system. The text system lets go of the fonts its layouts
 // hold as its generation changes, and so do these.
+const (
+	cachedGlyphChunkLines = 64
+	maxCachedLineGlyphs   = 2048
+)
+
+// cachedGlyphShift records a glyph whose Y differs from line.Baseline (e.g.
+// inline code BaselineShift or OpenType mark positioning) so cachedGlyphs can
+// reposition it accurately across fractional scroll / baseline snapping.
+type cachedGlyphShift struct {
+	idx   int
+	gY    float32
+	baseY float32
+}
+
 type cachedGlyphLine struct {
-	start, end int
-	y, height  float32
-	baseline   float32
-	baseY      float32
+	start, end           int
+	shiftStart, shiftEnd int
+	y, height            float32
+	baseline             float32
+	baseY                float32
+	minX, maxX           float32
+}
+
+type cachedGlyphChunk struct {
+	built      bool
+	builtFrame uint64
+	builtY     float32
+	builtDY    float32
+	glyphs     []scene.Glyph
+	shifts     []cachedGlyphShift
+	lines      []cachedGlyphLine
 }
 
 type cachedGlyphs struct {
@@ -373,8 +399,7 @@ type cachedGlyphs struct {
 	opaque        bool
 	spanKey       string
 	spanColorHash uint64
-	glyphs        []scene.Glyph
-	lines         []cachedGlyphLine
+	chunks        []cachedGlyphChunk
 }
 
 type heldText struct {
@@ -407,8 +432,13 @@ func (e *node) heldText() *heldText {
 		if g != nil {
 			g.layout = nil
 			g.spanKey = ""
-			g.glyphs = g.glyphs[:0]
-			g.lines = g.lines[:0]
+			for i := range g.chunks {
+				c := &g.chunks[i]
+				c.built = false
+				c.glyphs = c.glyphs[:0]
+				c.shifts = c.shifts[:0]
+				c.lines = c.lines[:0]
+			}
 		}
 		*t = heldText{gen: rt.gen, glyphs: g}
 	}
@@ -423,8 +453,13 @@ func (t *heldText) emptied() *heldText {
 		if g != nil {
 			g.layout = nil
 			g.spanKey = ""
-			g.glyphs = g.glyphs[:0]
-			g.lines = g.lines[:0]
+			for i := range g.chunks {
+				c := &g.chunks[i]
+				c.built = false
+				c.glyphs = c.glyphs[:0]
+				c.shifts = c.shifts[:0]
+				c.lines = c.lines[:0]
+			}
 		}
 		*t = heldText{glyphs: g}
 	}

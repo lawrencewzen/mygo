@@ -61,6 +61,38 @@ func layerSide(n int) int {
 	return min((n+effectLayerStep-1)/effectLayerStep*effectLayerStep, maxEffectLayer)
 }
 
+// paintRegionStart emits an OpBeginRegion marker for RetainLayer and
+// CacheVersion nodes so scene.Differ can isolate dirty rectangles per pane.
+func (p *Painter) paintRegionStart(e *node) (s *scene.Scene, start int, ok bool) {
+	if e.cache == nil || e.effecting {
+		return nil, 0, false
+	}
+	ri, has := e.cache.(interface {
+		regionInfo(*node) (uint64, uint64, bool)
+	})
+	if !has {
+		return nil, 0, false
+	}
+	id, rev, ok := ri.regionInfo(e)
+	if !ok {
+		return nil, 0, false
+	}
+	s = p.s
+	start = len(s.Ops)
+	s.BeginRegion(id, rev)
+	return s, start, true
+}
+
+// paintRegionEnd closes a region started by paintRegionStart, dropping empty
+// markers when nothing was emitted (e.g. offscreen or faded-out layers).
+func paintRegionEnd(s *scene.Scene, start int) {
+	if len(s.Ops) == start+1 {
+		s.Ops = s.Ops[:start]
+		return
+	}
+	s.EndRegion()
+}
+
 // paintEffect paints e through its effect, or blurred (Blur), and reports
 // whether it did: e's subtree rendered into its state's canvas, then the
 // effect over its box, or the canvas blurred. It paints nothing of e
