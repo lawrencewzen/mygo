@@ -1249,3 +1249,106 @@ func TestRetainLayerBypassClearsStateLayer(t *testing.T) {
 		t.Fatalf("Hole:true bypass left stale stateLayer[%d] = %d", childID, got)
 	}
 }
+
+// TestRetainLayerHitsWithRetainedListRows verifies that ListState{Retain: >0}
+// inside a RetainLayer does not poison canHitRetainedLayer via rt.kept, and
+// that retained row states stay alive across subsequent HIT frames.
+func TestRetainLayerHitsWithRetainedListRows(t *testing.T) {
+	ls := ListState{Retain: 20}
+	rev := uint64(1)
+	builds := 0
+	var layerNode *node
+	tt := coreNewTester(func(c *context) {
+		ctx := makeContext(c)
+		el := RetainLayer(ctx, "retained-list-pane", LayerSpec{
+			Rev:      rev,
+			W:        200,
+			H:        100,
+			OpaqueBG: RGB(255, 255, 255),
+		}, func(c *Context) {
+			builds++
+			List(c, &ls, 40).Grow(1).Rows(func(row ListRow) {
+				Box(row.Context).Height(25).Children(func() {
+					Textf(row.Context, "row %d", row.Index)
+				})
+			})
+		})
+		layerNode = el.node()
+	}, 200, 100)
+
+	// Frame 1: build top rows (0..~5).
+	tt.Frame()
+	if builds != 1 || layerNode == nil {
+		t.Fatalf("frame 1 builds=%d layerNode=%v", builds, layerNode)
+	}
+	// Scroll far down so initial rows move into ls.retainLRU / rt.kept.
+	ls.ScrollTo(20, Start)
+	rev = 2
+	tt.Frame()
+	if len(tt.rt.kept) == 0 {
+		t.Fatal("expected retained list rows in rt.kept after scrolling")
+	}
+	var keptID uint64
+	for id := range tt.rt.kept {
+		keptID = id
+		break
+	}
+	entry := tt.rt.retainedLayers[layerNode.id]
+	if entry == nil || len(entry.keptIDs) == 0 {
+		t.Fatal("expected retainedEntry.keptIDs populated on MISS")
+	}
+
+	// Subsequent frames with unchanged rev MUST HIT and keep the retained row alive.
+	buildsBefore := builds
+	for i := range 3 {
+		tt.Frame()
+		if builds != buildsBefore {
+			t.Fatalf("frame %d missed RetainLayer with retained list rows (builds %d -> %d)", i+3, buildsBefore, builds)
+		}
+		if !entry.hit {
+			t.Fatalf("frame %d expected entry.hit=true", i+3)
+		}
+		if !tt.rt.kept[keptID] || tt.rt.states[keptID] == nil {
+			t.Fatalf("frame %d pruned retained row %d (inKept=%v inStates=%v)",
+				i+3, keptID, tt.rt.kept[keptID], tt.rt.states[keptID] != nil)
+		}
+	}
+}
+
+// TestLookDirtyRetainedLayerDuringInFrameAsksBuild verifies that hover look
+// dirtying a HIT RetainLayer while rt.inFrame is true (e.g. rehover(true))
+// calls askBuild() so setHover does not fall back to lookDue/repaintFrame.
+func TestLookDirtyRetainedLayerDuringInFrameAsksBuild(t *testing.T) {
+	var layerNode *node
+	tt := coreNewTester(func(c *context) {
+		ctx := makeContext(c)
+		el := RetainLayer(ctx, "hover-pane", LayerSpec{
+			Rev:      1,
+			W:        120,
+			H:        80,
+			OpaqueBG: RGB(255, 255, 255),
+		}, func(c *Context) {
+			Box(c).Fill().Background(RGB(255, 255, 255))
+		})
+		layerNode = el.node()
+	}, 160, 120)
+
+	tt.Frame()
+	tt.Frame()
+	entry := tt.rt.retainedLayers[layerNode.id]
+	if entry == nil || !entry.hit {
+		t.Fatal("expected HIT RetainLayer on frame 2")
+	}
+
+	tt.rt.inFrame = true
+	tt.rt.buildAsked = false
+	tt.rt.lookDue = true
+	tt.rt.lookDirtyRetainedLayer(entry.id)
+	inFrameAsked := tt.rt.buildAsked
+	lookDue := tt.rt.lookDue
+	tt.rt.inFrame = false
+	if !inFrameAsked || lookDue || !entry.dirty {
+		t.Fatalf("lookDirtyRetainedLayer during inFrame: buildAsked=%v lookDue=%v dirty=%v",
+			inFrameAsked, lookDue, entry.dirty)
+	}
+}

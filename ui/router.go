@@ -805,7 +805,7 @@ func (r *Router) keep(c *context, box *node, v *routeView, level int, cur *route
 			if page == cur.pages[level] || v.leaving != nil && v.dir != 0 && page == r.pageAt(v.leaving, level) || rt.kept[id] {
 				continue
 			}
-			rt.kept[id] = true
+			rt.keepID(id)
 			n++
 		}
 	}

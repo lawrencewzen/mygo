@@ -215,6 +215,7 @@ type engine struct {
 	nbuilt      int
 	prevBuilt   []*state
 	prevKept    map[uint64]bool
+	keptLog     []uint64
 	prevDragSrc uint64
 	builtCheck  map[*state]bool // checkBuilt's
 	// builtSnap is what the view built, the checkBuilt of the tests: its
@@ -868,6 +869,7 @@ func (rt *engine) runFrame() {
 		}
 		rt.nextRegs = rt.nextRegs[:0]
 		clear(rt.kept)
+		rt.keptLog = rt.keptLog[:0]
 		rt.stack.router = nil // the pass's Router tells
 		rt.c.reset(now, appW, rt.insp.contentHeight(w, h))
 		rt.view(&rt.c)
@@ -1832,6 +1834,18 @@ func (rt *engine) checkBuilt() {
 
 // maxFree is how many pruned states the engine keeps for new elements.
 const maxFree = 256
+
+// keepID marks id as kept for this build pass so prune() does not collect it,
+// and logs newly added IDs in keptLog so RetainLayer can replay them on HIT.
+func (rt *engine) keepID(id uint64) {
+	if rt.kept == nil {
+		rt.kept = map[uint64]bool{}
+	}
+	if !rt.kept[id] {
+		rt.kept[id] = true
+		rt.keptLog = append(rt.keptLog, id)
+	}
+}
 
 // keptAlive reports whether a state the frame did not build is in a page
 // that a Router keeps: one of its history, or inside one.

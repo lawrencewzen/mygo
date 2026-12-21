@@ -66,7 +66,6 @@ type retainedEntry struct {
 	// Flags describing what the retained subtree contained on last MISS.
 	hasHole           bool
 	hasOverlay        bool
-	hasKeptPages      bool
 	hasWindowShortcut bool
 	hasFocus          bool
 	hasSelectable     bool
@@ -74,6 +73,7 @@ type retainedEntry struct {
 
 	// Retained subtree metadata for HIT replay & pruning protection.
 	states      []*state
+	keptIDs     []uint64
 	children    []*retainedEntry
 	hits        []hit
 	focusOrder  []uint64
@@ -265,7 +265,6 @@ func RetainLayer(c *Context, key any, spec LayerSpec, buildFn func(c *Context)) 
 	entry.dirty = false
 	entry.lookDirty = false
 	entry.hasOverlay = false
-	entry.hasKeptPages = false
 	entry.hasHole = false
 	entry.rev = spec.Rev
 	entry.w = spec.W
@@ -293,7 +292,7 @@ func RetainLayer(c *Context, key any, spec LayerSpec, buildFn func(c *Context)) 
 	rt.animating = false
 	regsBefore := len(rt.nextRegs)
 	actionsBefore := len(rt.actions)
-	keptBefore := len(rt.kept)
+	keptLogBefore := len(rt.keptLog)
 	overlayBefore := overlayChildCount(rt.c.overlay)
 
 	if buildFn != nil {
@@ -313,7 +312,12 @@ func RetainLayer(c *Context, key any, spec LayerSpec, buildFn func(c *Context)) 
 	entry.hadAnim = buildAnim
 	entry.wakeAt = layerWake
 	entry.hasOverlay = overlayChildCount(rt.c.overlay) > overlayBefore
-	entry.hasKeptPages = len(rt.kept) > keptBefore
+	entry.keptIDs = entry.keptIDs[:0]
+	for _, id := range rt.keptLog[keptLogBefore:] {
+		if rt.kept[id] {
+			entry.keptIDs = append(entry.keptIDs, id)
+		}
+	}
 
 	// Capture shortcuts registered inside this layer (both Element/Context
 	// registrations in rt.nextRegs and OnWindowShortcut actions in rt.actions).
@@ -461,7 +465,7 @@ func (rt *engine) canHitRetainedLayer(entry *retainedEntry, e *node, spec LayerS
 	if spec.Rev == 0 || spec.W <= 0 || spec.H <= 0 {
 		return false
 	}
-	if !entry.valid || entry.hasHole || entry.hasOverlay || entry.hasKeptPages || entry.hadAnim || entry.dirty || entry.lookDirty {
+	if !entry.valid || entry.hasHole || entry.hasOverlay || entry.hadAnim || entry.dirty || entry.lookDirty {
 		return false
 	}
 	if entry.dirtyFrame >= rt.frame {
@@ -494,6 +498,14 @@ func (rt *engine) canHitRetainedLayer(entry *retainedEntry, e *node, spec LayerS
 	}
 	if entry.canvas.img == nil || entry.canvas.img.W < cc.w || entry.canvas.img.H < cc.h {
 		return false
+	}
+	if spec.OpaqueBG.A == 255 {
+		s := rt.painted[2]
+		w := int(round((entry.lastX+spec.W)*s) - round(entry.lastX*s))
+		h := int(round((entry.lastY+spec.H)*s) - round(entry.lastY*s))
+		if w != cc.w || h != cc.h {
+			return false
+		}
 	}
 	// Global modes requiring live subtrees.
 	if rt.insp.open || rt.access || rt.accessProbe || rt.drag != nil || rt.incoming != nil ||
@@ -709,7 +721,12 @@ func (rt *engine) lookDirtyRetainedLayer(id uint64) {
 		cur = p
 	}
 	if needRebuild {
-		rt.requestFrame()
+		if rt.inFrame {
+			rt.repaintDue = time.Time{}
+			rt.askBuild()
+		} else {
+			rt.requestFrame()
+		}
 	}
 }
 
@@ -756,6 +773,11 @@ func (rt *engine) keepRetainedAlive(entry *retainedEntry) {
 			s.pass = rt.pass
 			rt.built = append(rt.built, s)
 			rt.nbuilt++
+		}
+	}
+	for _, id := range entry.keptIDs {
+		if rt.states[id] != nil {
+			rt.keepID(id)
 		}
 	}
 	for _, ch := range entry.children {
@@ -956,6 +978,11 @@ func (rt *engine) shiftRetainedLayer(entry *retainedEntry, dx, dy float32) {
 		entry.labels[i].r.X += dx
 		entry.labels[i].r.Y += dy
 	}
+	for _, id := range entry.keptIDs {
+		if rt.states[id] != nil {
+			rt.keepID(id)
+		}
+	}
 	for _, ch := range entry.children {
 		if ch == nil {
 			continue
@@ -1038,7 +1065,12 @@ func (rt *engine) appendRetainedTexts(root *node) {
 			rt.texts = append(rt.texts, entry.texts...)
 			return
 		}
-		for _, ch := range entry.children {
+		for _, id := range entry.keptIDs {
+		if rt.states[id] != nil {
+			rt.keepID(id)
+		}
+	}
+	for _, ch := range entry.children {
 			if ch != nil {
 				walk(ch)
 			}

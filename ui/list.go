@@ -2010,11 +2010,8 @@ func (s *ListState) retainRows(rt *engine, f *listFrame) {
 		s.retainLRU = s.retainLRU[:s.Retain]
 	}
 	if len(s.retainLRU) > 0 {
-		if rt.kept == nil {
-			rt.kept = map[uint64]bool{}
-		}
 		for _, id := range s.retainLRU {
-			rt.kept[id] = true
+			rt.keepID(id)
 		}
 	}
 }
