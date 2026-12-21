@@ -181,6 +181,41 @@ func TestWebViewCommitStateGranularFields(t *testing.T) {
 	if flags.hasDComp() || flags&dirtyBounds == 0 || flags&dirtyVisible == 0 {
 		t.Fatalf("controller-ready after geometry diff = %v, want bounds+visible only", flags)
 	}
+
+	// Regression (P0-2): shown before controller ready -> hidden -> controller
+	// ready while hidden -> re-shown at same rect MUST still emit dirtyBounds.
+	var stHiddenReady webViewCommitState
+	_, g3 := stHiddenReady.diff(noCtl)
+	stHiddenReady.commit(noCtl, g3)
+	hideNoCtl := webViewCommitInput{Shown: false, DPI: 96, ZOrder: -1, HasCtl: false}
+	_, g4 := stHiddenReady.diff(hideNoCtl)
+	stHiddenReady.commit(hideNoCtl, g4)
+	hideWithCtl := webViewCommitInput{Shown: false, DPI: 96, ZOrder: -1, HasCtl: true}
+	_, g5 := stHiddenReady.diff(hideWithCtl)
+	stHiddenReady.commit(hideWithCtl, g5)
+	if stHiddenReady.BoundsValid {
+		t.Fatal("BoundsValid must remain false until putBounds actually runs while shown")
+	}
+	flags, g6 := stHiddenReady.diff(base)
+	if flags&dirtyBounds == 0 || flags&dirtyVisible == 0 {
+		t.Fatalf("re-show after hidden controller-ready diff = %v, want bounds+visible", flags)
+	}
+	stHiddenReady.commit(base, g6)
+	if !stHiddenReady.BoundsValid {
+		t.Fatal("expected BoundsValid=true after shown commit with controller")
+	}
+
+	// Regression (P0-1): translating Frame and Clip together keeps webX/webY
+	// unchanged (0,0) but MUST return the updated g.pageAt for hit testing.
+	moved := base
+	moved.Placement = samplePlacement(150, 80, 300, 200)
+	flags, gm := stHiddenReady.diff(moved)
+	if flags&dirtyWebVisual != 0 {
+		t.Fatalf("expected dirtyWebVisual=0 on equal Frame/Clip shift, got %v", flags)
+	}
+	if gm.pageAt != [2]float32{150, 80} {
+		t.Fatalf("translated g.pageAt = %v, want [150 80]", gm.pageAt)
+	}
 }
 
 func TestWebViewSuspendStateMachine(t *testing.T) {
@@ -238,5 +273,16 @@ func TestWebViewSuspendStateMachine(t *testing.T) {
 	}
 	if !s.shouldDeferredSuspend(false, true) {
 		t.Fatal("expected deferred suspend once webview exists and is hidden")
+	}
+
+	// Regression (P1-5B): once TrySuspend is dispatched and fails, wantSuspend
+	// is cleared so PlaceWebViews does not retry infinitely.
+	call, gen3 := s.beginSuspend(false, true)
+	if !call {
+		t.Fatal("expected deferred TrySuspend dispatch")
+	}
+	s.finishSuspend(gen3, false)
+	if s.suspended || s.inFlight || s.shouldDeferredSuspend(false, true) {
+		t.Fatalf("failed TrySuspend must not leave deferred retry armed: %+v", s)
 	}
 }

@@ -623,4 +623,15 @@ func TestWebViewPlaceSteadyStateSkip(t *testing.T) {
 	if ch.calls != 4 {
 		t.Fatalf("while hidden placeWebViews calls = %d, want 4", ch.calls)
 	}
+
+	// Regression (P0-3): closing the engine clears webPlaceCache on the engine itself.
+	show = true
+	tt.Frame()
+	if len(tt.rt.webPlaceCache) != 1 {
+		t.Fatalf("expected 1 cached entry while shown, got %d", len(tt.rt.webPlaceCache))
+	}
+	tt.rt.close()
+	if tt.rt.webPlaceCache != nil {
+		t.Fatalf("expected webPlaceCache to be nil after close, got len=%d", len(tt.rt.webPlaceCache))
+	}
 }

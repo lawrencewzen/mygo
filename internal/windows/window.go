@@ -558,8 +558,14 @@ func (w *window) message(m uint32, wp, lp uintptr) (uintptr, bool) {
 			w.surface.dxgiOccluded = false
 			w.surface.send(platform.SurfaceEvent{Kind: platform.SurfaceShown})
 		}
+		dirty := false
 		for _, v := range w.webViews {
-			v.placeEmbedded()
+			if v.placeEmbedded() {
+				dirty = true
+			}
+		}
+		if dirty && w.surface != nil && w.surface.layer != nil {
+			w.surface.layer.commit()
 		}
 		if inputRegionShown != nil {
 			inputRegionShown(w, wp != 0)

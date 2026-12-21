@@ -57,8 +57,11 @@ type webViewCommitState struct {
 	// Valid is true after the first commit attempt.
 	// GeometryValid is true after at least one shown geometry commit so hidden
 	// views keep their last committed geometry until they move while shown.
+	// BoundsValid is true only after putBounds has actually been called with
+	// a valid controller while shown.
 	Valid         bool
 	GeometryValid bool
+	BoundsValid   bool
 }
 
 // webViewCommitInput describes the desired state for an embedded WebView.
@@ -178,10 +181,8 @@ func (s *webViewCommitState) diff(in webViewCommitInput) (webViewDirtyFlags, web
 		if g.cornerW != s.cornerW || g.cornerH != s.cornerH || g.radiiPx != s.radiiPx {
 			flags |= dirtyCorners
 		}
-		if in.HasCtl && (ctlJustReady || !s.Shown || g.bounds != s.bounds) {
-			if ctlJustReady || g.bounds != s.bounds {
-				flags |= dirtyBounds
-			}
+		if in.HasCtl && (!s.BoundsValid || g.bounds != s.bounds) {
+			flags |= dirtyBounds
 		}
 	}
 	if in.HasCtl && (!s.Valid || ctlJustReady || visible != prevVisible) {
@@ -219,7 +220,10 @@ func (s *webViewCommitState) commit(in webViewCommitInput, g webViewPixelGeometr
 	s.cornerW, s.cornerH = g.cornerW, g.cornerH
 	s.radiiPx = g.radiiPx
 	s.opacityF32 = g.opacityF32
-	s.bounds = g.bounds
+	if in.HasCtl {
+		s.BoundsValid = true
+		s.bounds = g.bounds
+	}
 }
 
 // webViewSuspendState tracks ICoreWebView2_3::TrySuspend / Resume lifecycle
@@ -233,12 +237,20 @@ type webViewSuspendState struct {
 
 // beginSuspend records a Suspend request. It returns callCOM=true only when
 // the WebView exists, is currently hidden, and is neither already suspended
-// nor mid-suspend.
+// nor mid-suspend. Once TrySuspend is actually dispatched, wantSuspend is
+// cleared so a runtime refusal does not trigger infinite retry loops.
 func (s *webViewSuspendState) beginSuspend(visible, hasWebView bool) (callCOM bool, gen uint64) {
-	s.wantSuspend = true
-	if !hasWebView || visible || s.suspended || s.inFlight {
+	if !hasWebView || visible {
+		if !s.suspended && !s.inFlight {
+			s.wantSuspend = true
+		}
 		return false, s.gen
 	}
+	if s.suspended || s.inFlight {
+		s.wantSuspend = false
+		return false, s.gen
+	}
+	s.wantSuspend = false
 	s.gen++
 	s.inFlight = true
 	return true, s.gen
@@ -251,7 +263,7 @@ func (s *webViewSuspendState) finishSuspend(gen uint64, ok bool) {
 		return
 	}
 	s.inFlight = false
-	s.suspended = ok && s.wantSuspend
+	s.suspended = ok
 }
 
 // beginResume cancels any pending suspend and returns callCOM=true when

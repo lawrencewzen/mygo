@@ -54,8 +54,10 @@ func coalesceMousePair(cur, next mouseMsgInfo) (mouseMsgInfo, bool) {
 		}
 		d1 := int32(int16(cur.WParam >> 16))
 		d2 := int32(int16(next.WParam >> 16))
+		p1 := d1%120 != 0
+		p2 := d2%120 != 0
 		sum := d1 + d2
-		if sum < -32768 || sum > 32767 {
+		if p1 != p2 || sum == 0 || (p1 && sum%120 == 0) || sum < -32768 || sum > 32767 {
 			return cur, false
 		}
 		merged := next

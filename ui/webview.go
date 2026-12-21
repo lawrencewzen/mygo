@@ -1,10 +1,7 @@
 package ui
 
 import (
-	"runtime"
 	"slices"
-	"sync"
-	"weak"
 
 	"github.com/egoist/mygo/internal/platform"
 	"github.com/egoist/mygo/internal/scene"
@@ -391,8 +388,6 @@ type webViewCacheEntry struct {
 	placed placedWebView
 }
 
-var webViewPlaceCache sync.Map // weak.Pointer[engine] -> []webViewCacheEntry
-
 func placedWebViewsMatchCache(cache []webViewCacheEntry, cur []placedWebView, h host) bool {
 	if len(cache) != len(cur) {
 		return false
@@ -435,25 +430,19 @@ func (rt *engine) placeWebViews() {
 	if len(rt.webPlaces) == 0 && !rt.webShown {
 		return
 	}
-	key := weak.Make(rt)
 	if len(rt.webPlaces) == 0 {
 		rt.webShown = false
-		webViewPlaceCache.Delete(key)
+		clear(rt.webPlaceCache)
+		rt.webPlaceCache = nil
 		rt.host.placeWebViews(rt.windowWebViews(rt.webViewPlacements()))
 		return
 	}
 	rt.webShown = true
 	cur := rt.windowWebViews(rt.webViewPlacements())
-	if raw, ok := webViewPlaceCache.Load(key); ok {
-		if cache, ok := raw.([]webViewCacheEntry); ok && placedWebViewsMatchCache(cache, cur, rt.host) {
-			return
-		}
-	} else {
-		runtime.AddCleanup(rt, func(k weak.Pointer[engine]) {
-			webViewPlaceCache.Delete(k)
-		}, key)
+	if placedWebViewsMatchCache(rt.webPlaceCache, cur, rt.host) {
+		return
 	}
-	webViewPlaceCache.Store(key, snapshotWebViews(cur, rt.host))
+	rt.webPlaceCache = snapshotWebViews(cur, rt.host)
 	rt.host.placeWebViews(cur)
 }
 

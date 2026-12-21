@@ -401,6 +401,11 @@ func (w *window) placeEmbedded() bool {
 	}
 	visible := w.shown && !w.host.hidden
 	flags, g := w.embedState.diff(in)
+	if in.Shown {
+		// Always sync hit-testing origin/scale even when webX/webY (at - clip)
+		// did not change across pane translation or DPI change.
+		w.pageAt, w.pageScale = g.pageAt, [2]float32{g.scaleX, g.scaleY}
+	}
 	if flags == 0 {
 		if visible && w.suspendState.shouldAutoResume() {
 			w.Resume()
@@ -431,7 +436,6 @@ func (w *window) placeEmbedded() bool {
 		}
 	}
 	if flags&dirtyWebVisual != 0 {
-		w.pageAt, w.pageScale = g.pageAt, [2]float32{g.scaleX, g.scaleY}
 		// The page draws from its visual's origin.
 		place(w.webVis, g.webX, g.webY, g.scaleX, g.scaleY)
 	}
@@ -496,7 +500,8 @@ func (w *window) invokeTrySuspend(gen uint64) {
 	}
 	defer release(wv3)
 	hr := withHandler(func(errCode, ok uintptr) {
-		w.suspendState.finishSuspend(gen, !failed(errCode) && ok != 0)
+		// Win64/ARM64 ABI leaves the upper 32 bits of BOOL undefined.
+		w.suspendState.finishSuspend(gen, !failed(errCode) && uint32(ok) != 0)
 	}, func(h uintptr) uintptr {
 		return comCall(wv3, wv3TrySuspend, h)
 	})

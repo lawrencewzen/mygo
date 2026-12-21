@@ -80,4 +80,26 @@ func TestCoalesceMouseWheel(t *testing.T) {
 	if _, ok := coalesceMousePair(oa, ob); ok {
 		t.Fatal("must not overflow int16 wheel delta")
 	}
+
+	// Regression (P1-6): preserve precise touchpad classification (delta%120 != 0).
+	p1 := mouseMsgInfo{HWnd: 1, Message: winWMMouseWheel, WParam: packWheel(40, 0), LParam: 0x0064_00C8}
+	p2 := mouseMsgInfo{HWnd: 1, Message: winWMMouseWheel, WParam: packWheel(40, 0), LParam: 0x0064_00C8}
+	if pm, ok := coalesceMousePair(p1, p2); !ok || int16(pm.WParam>>16) != 80 {
+		t.Fatalf("expected two +40 precise deltas to coalesce to 80, got (%d, %v)", int16(pm.WParam>>16), ok)
+	}
+	// Precise deltas summing to a multiple of 120 must NOT coalesce.
+	p60a := mouseMsgInfo{HWnd: 1, Message: winWMMouseWheel, WParam: packWheel(60, 0), LParam: 0x0064_00C8}
+	p60b := mouseMsgInfo{HWnd: 1, Message: winWMMouseWheel, WParam: packWheel(60, 0), LParam: 0x0064_00C8}
+	if _, ok := coalesceMousePair(p60a, p60b); ok {
+		t.Fatal("must not coalesce precise deltas summing to 120")
+	}
+	// Mixed precise + discrete deltas must NOT coalesce.
+	if _, ok := coalesceMousePair(p60a, a); ok {
+		t.Fatal("must not coalesce precise and discrete deltas")
+	}
+	// Canceling deltas summing to 0 must NOT coalesce.
+	neg120 := mouseMsgInfo{HWnd: 1, Message: winWMMouseWheel, WParam: packWheel(-120, 0), LParam: 0x0064_00C8}
+	if _, ok := coalesceMousePair(a, neg120); ok {
+		t.Fatal("must not coalesce deltas summing to 0")
+	}
 }

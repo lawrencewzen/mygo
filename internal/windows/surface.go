@@ -523,6 +523,7 @@ func (s *surface) fillUncovered() {
 	procExcludeClipRect.Call(dc, 0, 0, uintptr(sr.Right), uintptr(sr.Bottom))
 	procFillRect.Call(dc, uintptr(unsafe.Pointer(&c)), s.bgBrush)
 	procReleaseDC.Call(s.w.hwnd, dc)
+	procGdiFlush.Call()
 }
 
 // fillUnder paints the window's whole client area with the content's
@@ -555,6 +556,7 @@ func (s *surface) fillUnder() {
 	}
 	procFillRect.Call(dc, uintptr(unsafe.Pointer(&c)), s.bgBrush)
 	procReleaseDC.Call(s.w.hwnd, dc)
+	procGdiFlush.Call()
 }
 
 func (s *surface) PresentPixels(pix []byte, stride, width, height int) {
@@ -819,9 +821,9 @@ func (s *surface) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, bool
 			}
 		}
 		s.send(platform.SurfaceEvent{Kind: platform.SurfaceResize})
-		// Coalesce burst WM_SIZE events into a paced WM_PAINT instead of
-		// blocking inside SetWindowPos with synchronous RedrawWindow/DwmFlush.
-		procInvalidateRectW.Call(s.hwnd, 0, 0)
+		// Draw at once, so the content follows the window and stays in sync
+		// with embedded WebViews during Win32's modal resize loop.
+		s.drawNow()
 		return 0, true
 	case wmPointerDown, wmPointerUpdate, wmPointerUp:
 		if s.pointerMessage(m, wp) {
