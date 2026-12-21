@@ -1104,3 +1104,148 @@ func TestRetainLayerAccessAllAndSubsequentHit(t *testing.T) {
 		t.Fatal("frame 4 expected entry.hit=true")
 	}
 }
+
+// TestRetainLayerHitDoesNotResizeOrBlankOnMismatch verifies that a HIT
+// RetainLayer never resizes or blanks its already-painted canvas when p.layer()
+// sees a dimension mismatch or when makeRoom() invalidates AtlasGen/EvictFrame
+// mid-frame.
+func TestRetainLayerHitDoesNotResizeOrBlankOnMismatch(t *testing.T) {
+	builds := 0
+	var layerNode *node
+	tt := coreNewTester(func(c *context) {
+		ctx := makeContext(c)
+		el := RetainLayer(ctx, "no-blank-pane", LayerSpec{
+			Rev:      1,
+			W:        120,
+			H:        80,
+			OpaqueBG: RGB(240, 240, 240),
+		}, func(c *Context) {
+			builds++
+			Box(c).Fill().Background(RGB(40, 80, 120))
+		})
+		layerNode = el.node()
+	}, 200, 120)
+
+	tt.Frame()
+	if builds != 1 || layerNode == nil {
+		t.Fatalf("frame 1 builds=%d layerNode=%v", builds, layerNode)
+	}
+	entry := tt.rt.retainedLayers[layerNode.id]
+	if entry == nil || entry.canvas == nil {
+		t.Fatal("missing retained entry/canvas")
+	}
+	savedCanvas := entry.canvas
+	savedVer := savedCanvas.img.Version()
+	savedW, savedH := savedCanvas.img.W, savedCanvas.img.H
+
+	// Frame 2: HIT.
+	tt.Frame()
+	if builds != 1 || !entry.hit {
+		t.Fatalf("frame 2 expected HIT, builds=%d hit=%v", builds, entry.hit)
+	}
+
+	// Simulate p.layer() seeing a mismatched size on a HIT RetainLayer (e.g.
+	// 1px snap drift from fractional parent offset). It must NOT resize/blank
+	// the canvas, must return the painted cc.w/cc.h, and must mark dirty.
+	entry.dirty = false
+	tt.rt.animating = false
+	gotCV, _, _, gotW, gotH := tt.rt.painter.layer(layerNode, Rect{W: 300, H: 250}, savedCanvas.cache.scale)
+	if gotCV != savedCanvas {
+		t.Fatal("p.layer replaced canvas on HIT RetainLayer")
+	}
+	if savedCanvas.img.W != savedW || savedCanvas.img.H != savedH || savedCanvas.img.Version() != savedVer {
+		t.Fatalf("p.layer resized/bumped HIT canvas: (%dx%d v%d) -> (%dx%d v%d)",
+			savedW, savedH, savedVer, savedCanvas.img.W, savedCanvas.img.H, savedCanvas.img.Version())
+	}
+	if gotW != savedCanvas.cache.w || gotH != savedCanvas.cache.h {
+		t.Fatalf("p.layer returned (%d,%d), want painted (%d,%d)", gotW, gotH, savedCanvas.cache.w, savedCanvas.cache.h)
+	}
+	if entry.valid || !entry.dirty || !tt.rt.animating {
+		t.Fatalf("expected invalidation after HIT size mismatch: valid=%v dirty=%v animating=%v",
+			entry.valid, entry.dirty, tt.rt.animating)
+	}
+
+	// Simulate mid-frame invalidateRetainedForAtlas() during makeRoom() retry.
+	entry.valid = true
+	entry.dirty = false
+	tt.rt.animating = false
+	entry.atlasGen = tt.rt.text.AtlasGen() - 1
+	tt.rt.invalidateRetainedForAtlas()
+	if entry.valid || !entry.dirty || !tt.rt.animating {
+		t.Fatalf("expected invalidation after invalidateRetainedForAtlas: valid=%v dirty=%v animating=%v",
+			entry.valid, entry.dirty, tt.rt.animating)
+	}
+	// Retry paint pass in the same frame must keep the painted canvas intact
+	// and still emit an OpImage quad (never blank/skipped).
+	tt.rt.paint(tt.rt.c.root, 200, 120, 1)
+	if savedCanvas.img.Version() != savedVer {
+		t.Fatal("retry paint pass must not overwrite painted HIT canvas")
+	}
+	sawImage := false
+	for _, op := range tt.rt.scene.Ops {
+		if op.Kind == scene.OpImage && op.Image == savedCanvas.img {
+			sawImage = true
+			break
+		}
+	}
+	if !sawImage {
+		t.Fatal("retry paint pass dropped OpImage for HIT RetainLayer")
+	}
+
+	// Frame 3: must rebuild cleanly after invalidation.
+	tt.Frame()
+	if builds != 2 {
+		t.Fatalf("frame 3 expected MISS rebuild, builds=%d", builds)
+	}
+}
+
+// TestRetainLayerBypassClearsStateLayer verifies that switching a pane from
+// RetainLayer to a plain Box or Hole:true clears stale rt.stateLayer entries
+// for its descendants while a sibling pane stays retained.
+func TestRetainLayerBypassClearsStateLayer(t *testing.T) {
+	mode := "retain"
+	var childID uint64
+	tt := coreNewTester(func(c *context) {
+		ctx := makeContext(c)
+		coreRow(c).Size(300, 100).Children(func() {
+			RetainLayer(ctx, "sibling", LayerSpec{Rev: 1, W: 100, H: 100, OpaqueBG: RGB(255, 255, 255)}, func(c *Context) {
+				Box(c).Fill()
+			})
+			buildBody := func(c *Context) {
+				child := Box(c.Key("active-child")).Fill()
+				childID = child.ID()
+			}
+			switch mode {
+			case "retain":
+				RetainLayer(ctx, "active", LayerSpec{Rev: 1, W: 100, H: 100, OpaqueBG: RGB(255, 255, 255)}, buildBody)
+			case "hole":
+				RetainLayer(ctx, "active", LayerSpec{Rev: 1, W: 100, H: 100, Hole: true}, buildBody)
+			case "plain":
+				Box(ctx.Key("active")).Size(100, 100).Children(func() { buildBody(ctx) })
+			}
+		})
+	}, 300, 100)
+
+	tt.Frame()
+	if childID == 0 || tt.rt.stateLayer[childID] == 0 {
+		t.Fatalf("expected child %d mapped in stateLayer, got %d", childID, tt.rt.stateLayer[childID])
+	}
+
+	mode = "plain"
+	tt.Frame()
+	if got := tt.rt.stateLayer[childID]; got != 0 {
+		t.Fatalf("plain Box bypass left stale stateLayer[%d] = %d", childID, got)
+	}
+
+	mode = "retain"
+	tt.Frame()
+	if tt.rt.stateLayer[childID] == 0 {
+		t.Fatalf("expected child %d re-mapped in stateLayer on retain", childID)
+	}
+
+	mode = "hole"
+	tt.Frame()
+	if got := tt.rt.stateLayer[childID]; got != 0 {
+		t.Fatalf("Hole:true bypass left stale stateLayer[%d] = %d", childID, got)
+	}
+}

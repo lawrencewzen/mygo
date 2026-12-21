@@ -236,3 +236,54 @@ func TestDifferRememberAfterCompaction(t *testing.T) {
 	}
 	d.Remember(f3)
 }
+
+// TestDamageSubpixelGlyphUsesColorAtlas verifies that ClearType subpixel glyphs
+// (Subpixel: true, Colored: false) check ColorAtlas change rects rather than
+// MaskAtlas change rects.
+func TestDamageSubpixelGlyphUsesColorAtlas(t *testing.T) {
+	mask := NewAtlas(1, 64, 64)
+	color := NewAtlas(4, 64, 64)
+	makeScene := func() *Scene {
+		return &Scene{
+			Width:      100,
+			Height:     100,
+			MaskAtlas:  mask,
+			ColorAtlas: color,
+			Glyphs: []Glyph{{
+				X: 10, Y: 10, W: 12, H: 12,
+				U: 0, V: 0, UW: 12, VH: 12,
+				Subpixel: true, Colored: false,
+			}},
+			Ops: []Op{{
+				Kind: OpGlyphs, Rect: Rect{X: 10, Y: 10, W: 12, H: 12},
+				Start: 0, End: 1,
+			}},
+		}
+	}
+
+	s1 := makeScene()
+	d := Differ{Reach: 1}
+	d.Diff(s1)
+	d.Remember(s1)
+
+	// Changing only MaskAtlas must NOT damage a subpixel glyph.
+	x, y, ok := mask.Alloc(12, 12)
+	if !ok {
+		t.Fatal("mask alloc failed")
+	}
+	mask.Put(x, y, 12, 12, make([]byte, 12*12), 12)
+	s2 := makeScene()
+	dmg, known := d.Diff(s2)
+	if !known || len(dmg) != 0 {
+		t.Fatalf("MaskAtlas change falsely damaged subpixel glyph: dmg=%v known=%v", dmg, known)
+	}
+	d.Remember(s2)
+
+	// Changing ColorAtlas overlapping the glyph's UV MUST damage it.
+	color.Put(0, 0, 12, 12, make([]byte, 12*12*4), 12*4)
+	s3 := makeScene()
+	dmg, known = d.Diff(s3)
+	if !known || len(dmg) == 0 {
+		t.Fatalf("ColorAtlas change failed to damage subpixel glyph: dmg=%v known=%v", dmg, known)
+	}
+}

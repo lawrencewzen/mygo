@@ -43,7 +43,7 @@ type Atlas struct {
 }
 
 // maxAtlasFreeSlots caps retained recycled slots to bound memory and scan cost.
-const maxAtlasFreeSlots = 512
+const maxAtlasFreeSlots = 4096
 
 func freeBucket(h int) int { return (h + 3) / 4 }
 
@@ -152,6 +152,13 @@ func (a *Atlas) AdvanceFrame() {
 // FreeCount returns the number of reusable recycled slots (excluding pending
 // deferred slots).
 func (a *Atlas) FreeCount() int { return a.freeCount }
+
+// NeedsPreEvict reports whether lasting shelves are approaching capacity while
+// recycled free buckets remain sparse, so callers can pre-evict stale glyphs
+// into the deferred free queue before Alloc hits a full atlas.
+func (a *Atlas) NeedsPreEvict() bool {
+	return a.bottom >= a.H*3/4 && a.freeCount < maxAtlasFreeSlots/4
+}
 
 func (a *Atlas) clearFree() {
 	clear(a.freeBuckets)

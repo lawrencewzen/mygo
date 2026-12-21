@@ -146,9 +146,9 @@ func (rk *retainedKeeper) draw(cv *Canvas, p *Painter, scale float32, w, h int, 
 		return false
 	}
 	if rk.hit {
-		if entry != nil && entry.valid && entry.canvas == cv && cv.cache != nil && cv.cache.painted {
+		if entry != nil && entry.canvas == cv && cv != nil && cv.cache != nil && cv.cache.painted {
 			cc := cv.cache
-			if cc.w == w && cc.h == h && cc.scale == scale &&
+			if entry.valid && cc.w == w && cc.h == h && cc.scale == scale &&
 				entry.atlasGen == p.rt.text.AtlasGen() &&
 				p.rt.text.EvictFrame() <= entry.paintedTextFrame {
 				if entry.paintedTextFrame < p.minGlyphFrame {
@@ -158,11 +158,17 @@ func (rk *retainedKeeper) draw(cv *Canvas, p *Painter, scale float32, w, h int, 
 				// emits a single OpImage quad referencing the existing canvas texture.
 				return true
 			}
+			// Mismatch (dimensions, scale, AtlasGen, EvictFrame, or mid-frame
+			// makeRoom() invalidation): keep presenting the already-painted GPU
+			// texture this frame so the pane never flashes blank/white, and
+			// schedule a full rebuild next frame. Never call cv.drawn(p) or
+			// fall through to kl.draw on a HIT node (buildFn was skipped and
+			// e.first == nil).
+			entry.valid = false
+			p.rt.dirtyRetainedLayer(entry.id)
+			p.rt.animating = true
+			return true
 		}
-		// Any mismatch (dimensions, scale, AtlasGen, EvictFrame, or a second
-		// paint pass in the same frame after invalidation) must never fall
-		// through to kl.draw on a HIT node because buildFn was skipped and
-		// e.first == nil. Invalidate and schedule a full rebuild next frame.
 		if entry != nil {
 			entry.valid = false
 			p.rt.dirtyRetainedLayer(entry.id)
@@ -221,6 +227,14 @@ func RetainLayer(c *Context, key any, spec LayerSpec, buildFn func(c *Context)) 
 			entry.hasHole = true
 			entry.valid = false
 			entry.activeFrame = 0
+			if len(rt.stateLayer) > 0 {
+				for _, st := range entry.states {
+					if st != nil && rt.stateLayer[st.id] == entry.id {
+						delete(rt.stateLayer, st.id)
+					}
+				}
+			}
+			entry.states = entry.states[:0]
 		}
 		if buildFn != nil {
 			e.Children(func() { buildFn(c) })
@@ -475,7 +489,10 @@ func (rt *engine) canHitRetainedLayer(entry *retainedEntry, e *node, spec LayerS
 		return false
 	}
 	cc := entry.canvas.cache
-	if !cc.painted || cc.hadAnim || cc.w <= 0 || cc.h <= 0 {
+	if !cc.painted || cc.hadAnim || cc.w <= 0 || cc.h <= 0 || cc.scale != rt.painted[2] {
+		return false
+	}
+	if entry.canvas.img == nil || entry.canvas.img.W < cc.w || entry.canvas.img.H < cc.h {
 		return false
 	}
 	// Global modes requiring live subtrees.
@@ -693,6 +710,28 @@ func (rt *engine) lookDirtyRetainedLayer(id uint64) {
 	}
 	if needRebuild {
 		rt.requestFrame()
+	}
+}
+
+// invalidateRetainedForAtlas invalidates any RetainLayer that HIT on the
+// current frame if makeRoom() bumped AtlasGen or EvictFrame mid-frame. The
+// retry paint pass still presents the already-rasterized GPU canvas texture
+// (see retainedKeeper.draw) and rebuilds on the next frame.
+func (rt *engine) invalidateRetainedForAtlas() {
+	if len(rt.retainedLayers) == 0 {
+		return
+	}
+	atlasGen := rt.text.AtlasGen()
+	evictFrame := rt.text.EvictFrame()
+	for _, entry := range rt.retainedLayers {
+		if entry == nil || !entry.hit || entry.activeFrame != rt.frame {
+			continue
+		}
+		if entry.atlasGen != atlasGen || evictFrame > entry.paintedTextFrame {
+			entry.valid = false
+			rt.dirtyRetainedLayer(entry.id)
+			rt.animating = true
+		}
 	}
 }
 

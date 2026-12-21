@@ -1104,7 +1104,7 @@ func (r *Renderer) drawFrame(s *scene.Scene) (bool, error) {
 			r.redrew = redrewNothing
 			return false, nil
 		}
-		if known && r.part.Set(damage, s.Width, s.Height, func(d []image.Rectangle) []image.Rectangle { return r.diff.AddBackdrops(s, d) }) {
+		if known && !(r.tearing && r.presentsUncapped()) && r.part.Set(damage, s.Width, s.Height, func(d []image.Rectangle) []image.Rectangle { return r.diff.AddBackdrops(s, d) }) {
 			if len(r.part.Rects) == 0 {
 				// What changed is outside the frame: the swap chain shows
 				// it already.
@@ -1114,6 +1114,11 @@ func (r *Renderer) drawFrame(s *scene.Scene) (bool, error) {
 				return false, nil
 			}
 			part, r.redrew = &r.part, redrewPart
+		}
+	}
+	if r.ctx != 0 {
+		if q := r.cost.begin(r.ctx); q != nil {
+			defer r.cost.end(r.ctx, q)
 		}
 	}
 	if err := r.syncAtlas(&r.mask, s.MaskAtlas, formatR8Unorm); err != nil {
@@ -1382,11 +1387,6 @@ func (r *Renderer) drawBuilt(s *scene.Scene, b *gpu.Builder, rtv uintptr, part *
 		call(r.ctx1, ctx1ClearView, rtv, uintptr(unsafe.Pointer(&clear[0])), uintptr(unsafe.Pointer(&areas[0])), uintptr(len(areas)))
 	} else {
 		r.clearWhole(rtv, s, clear)
-	}
-	if rtv == r.rtv {
-		if q := r.cost.begin(ctx); q != nil {
-			defer r.cost.end(ctx, q)
-		}
 	}
 	call(ctx, ctxRSSetState, r.raster)
 	call(ctx, ctxIASetPrimitiveTopology, topologyTriangleStrip)
@@ -2041,8 +2041,8 @@ func (r *Renderer) present(sync uintptr) error {
 // DXGI_PRESENT_DO_NOT_WAIT (presentFlags), it returns errStillDrawing when
 // Present would have waited, and the frame is not presented.
 func (r *Renderer) show(sync uintptr) error {
-	params := r.presentParams()
 	flags := r.presentFlags(sync)
+	params := r.presentParams(flags)
 	hr := presentCall(r.swapChain, sync, flags, params)
 	if flags&presentDoNotWait != 0 && uint32(hr) == dxgiErrorInvalidCall {
 		// A swap chain that takes no DXGI_PRESENT_DO_NOT_WAIT presents
@@ -2086,9 +2086,10 @@ func (r *Renderer) show(sync uintptr) error {
 }
 
 // presentParams returns what Present1 is given of the part of the frame
-// drawn, nil when it drew whole.
-func (r *Renderer) presentParams() *presentParameters {
-	if r.redrew != redrewPart {
+// drawn, nil when it drew whole or when tearing is requested (DXGI forbids
+// dirty rects with DXGI_PRESENT_ALLOW_TEARING).
+func (r *Renderer) presentParams(flags uintptr) *presentParameters {
+	if r.redrew != redrewPart || flags&presentTearing != 0 {
 		return nil
 	}
 	r.params = presentParameters{DirtyRectsCount: uint32(len(r.part.Rects)), DirtyRects: unsafe.SliceData(r.part.Rects)}

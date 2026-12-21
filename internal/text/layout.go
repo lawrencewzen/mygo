@@ -1027,6 +1027,12 @@ func (s *System) EndFrame() {
 	s.frameAtomic.Store(s.frame)
 	s.MaskAtlas.AdvanceFrame()
 	s.ColorAtlas.AdvanceFrame()
+	if s.ColorAtlas.NeedsPreEvict() {
+		s.evictOldGlyphs(true, s.ColorAtlas, s.ColorAtlas.W*s.ColorAtlas.H/16)
+	}
+	if s.MaskAtlas.NeedsPreEvict() {
+		s.evictOldGlyphs(false, s.MaskAtlas, s.MaskAtlas.W*s.MaskAtlas.H/16)
+	}
 	if k, ok := s.eng.(shapingKeeper); ok {
 		k.endFrame()
 	}

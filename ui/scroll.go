@@ -53,8 +53,29 @@ func (s *ScrollState) ScrollTo(x, y float32, a Animation) {
 	s.glide.to, s.glide.a, s.glide.moved = [2]float32{x, y}, a, true
 }
 
-// Scrolling reports whether a ScrollTo is on its way.
-func (s *ScrollState) Scrolling() bool { return s.glide != nil }
+// Scrolling reports whether the container is currently scrolling via ScrollTo,
+// a wheel glide (or smooth ScrollIntoView), or scrollbar thumb dragging.
+func (s *ScrollState) Scrolling() bool {
+	if s == nil {
+		return false
+	}
+	if s.glide != nil {
+		return true
+	}
+	if s.state == nil {
+		return false
+	}
+	for _, b := range s.state.bindings {
+		if b.closed || b.window == nil || b.window.rt == nil {
+			continue
+		}
+		rt := b.window.rt
+		if st := rt.states[b.id]; st != nil && (st.wheel != nil || rt.scrollDrag.st == st) {
+			return true
+		}
+	}
+	return false
+}
 
 // TrackScroll keeps the scrolling of a scroll container (Scroll,
 // ScrollHorizontal, ScrollBoth, List) in *s: the container shows its

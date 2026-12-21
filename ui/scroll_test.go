@@ -503,3 +503,39 @@ func TestTabScrollsTheFocusIntoView(t *testing.T) {
 		t.Errorf("Tab to a button in a list below the window: it is at %v..%v", button.y, button.y+button.h)
 	}
 }
+
+func TestScrollStateScrollingWheelAndDrag(t *testing.T) {
+	var s ScrollState
+	var sc *node
+	tt, now := clockTester(func(c *context) {
+		sc = coreScroll(c).Size(100, 100).TrackScroll(&s)
+		sc.Children(func() {
+			coreBox(c).Size(100, 1000).Shrink(0)
+		})
+	}, 200, 200)
+	if s.Scrolling() {
+		t.Fatal("expected idle ScrollState.Scrolling() == false")
+	}
+
+	// Non-precise mouse wheel scroll starts wheel glide -> Scrolling() == true.
+	tt.rt.pointerX, tt.rt.pointerY = 50, 50
+	tt.rt.scroll(0, 120, 0, false, false)
+	if !s.Scrolling() {
+		t.Fatal("expected ScrollState.Scrolling() == true during wheel glide")
+	}
+	*now = now.Add(300 * time.Millisecond)
+	tt.Frame()
+	if s.Scrolling() {
+		t.Fatal("expected ScrollState.Scrolling() == false after wheel glide settled")
+	}
+
+	// Scrollbar thumb drag -> Scrolling() == true until released.
+	tt.rt.scrollDrag.st = sc.st
+	if !s.Scrolling() {
+		t.Fatal("expected ScrollState.Scrolling() == true during scrollbar drag")
+	}
+	tt.rt.scrollDrag.st = nil
+	if s.Scrolling() {
+		t.Fatal("expected ScrollState.Scrolling() == false after scrollbar drag ended")
+	}
+}

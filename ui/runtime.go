@@ -479,7 +479,11 @@ type engine struct {
 	// the elements whose look follows their hover as they paint (setHover,
 	// hoverNeeds): whatever asks for a frame built anew (askBuild) clears
 	// it. painting tells that the frame is painting, for Hovered.
+	// paintingExit counts active exit-transition or drag-copy subtrees so
+	// Element queries in cloned ghost closures return false instead of
+	// panicking with expired-handle diagnostics.
 	lookDue, painting bool
+	paintingExit      int
 	// lookFrame is the latest rt.paintFrames triggered by lookDue, so
 	// keptLayer redraws when a hover style change happens without a rebuild.
 	lookFrame uint64
@@ -981,6 +985,7 @@ func (rt *engine) runFrame() {
 		// The glyph atlas filled up and left some out: make room, keeping
 		// what the frame draws, and paint it again.
 		rt.makeRoom(try == 1)
+		rt.invalidateRetainedForAtlas()
 		rt.paint(root, w, h, scale)
 	}
 	if checkBuilt != nil {
@@ -1267,6 +1272,7 @@ func (rt *engine) repaintFrame(w, h, scale float32) {
 	}
 	for try := 0; try < 2 && rt.text.Full(); try++ {
 		rt.makeRoom(try == 1)
+		rt.invalidateRetainedForAtlas()
 		rt.paint(root, w, h, scale)
 	}
 	if checkBuilt != nil {
@@ -2293,6 +2299,8 @@ func (rt *engine) commitElement(e *node, clip Rect, hidden bool) {
 		if e.id == rt.focused {
 			cl.hasFocus = true
 		}
+	} else if rt.commitLayer == nil && len(rt.stateLayer) > 0 {
+		delete(rt.stateLayer, s.id)
 	}
 	retainedEntry, prevCommitLayer := rt.beginCommitRetained(e, clip)
 	if prevCommitLayer != rt.commitLayer || (retainedEntry != nil && retainedEntry.hit) {

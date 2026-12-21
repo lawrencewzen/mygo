@@ -244,6 +244,19 @@ func (p *Painter) layer(e *node, from Rect, s float32) (cv *Canvas, x0, y0 float
 		return nil, 0, 0, 0, 0
 	}
 	cv = e.st.effectLayer
+	if rk, ok := e.cache.(*retainedKeeper); ok && rk.hit && rk.entry != nil &&
+		cv != nil && cv == rk.entry.canvas && cv.cache != nil && cv.cache.painted &&
+		cv.img != nil && cv.img.W >= cv.cache.w && cv.img.H >= cv.cache.h &&
+		cv.cache.w > 0 && cv.cache.h > 0 {
+		// Never resize/replace a HIT retained layer's painted canvas: doing so
+		// clears it to a blank texture and causes a 1-frame white flash.
+		if cv.cache.w != w || cv.cache.h != h {
+			rk.entry.valid = false
+			p.rt.dirtyRetainedLayer(rk.entry.id)
+			p.rt.animating = true
+		}
+		return cv, x0, y0, cv.cache.w, cv.cache.h
+	}
 	switch {
 	case cv == nil:
 		cv = NewCanvas(layerSide(w), layerSide(h))

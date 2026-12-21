@@ -331,7 +331,14 @@ func (p *Painter) element(e *node) {
 	if styled {
 		built = builtStyle{e.bg, e.borderC, e.ts.color, e.opacity, e.opacitySet, e.shadows}
 	}
+	exiting := e.leaving != 0 || p.copying
+	if exiting {
+		p.rt.paintingExit++
+	}
 	defer func() {
+		if exiting {
+			p.rt.paintingExit--
+		}
 		p.transform, p.inline, p.theme, p.owner = savedTransform, savedInline, savedTheme, savedOwner
 		if styled {
 			e.bg, e.borderC, e.ts.color, e.opacity, e.opacitySet, e.shadows = built.bg, built.border, built.text, built.opacity, built.opacitySet, built.shadows

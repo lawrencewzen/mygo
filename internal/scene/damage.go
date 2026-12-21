@@ -620,7 +620,7 @@ func (d *Differ) sameGlyphs(ga []Glyph, s *Scene, gb []Glyph, maskRects, colorRe
 			continue
 		}
 		rects := maskRects
-		if g.Colored {
+		if g.Colored || g.Subpixel {
 			rects = colorRects
 		}
 		at := image.Rect(int(g.U), int(g.V), int(g.U)+int(g.UW), int(g.V)+int(g.VH))

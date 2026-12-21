@@ -97,6 +97,9 @@ func (e Element) lookup() *node {
 func (e Element) node() *node {
 	n := e.lookup()
 	if n == nil && e.owner != nil && e.owner.rt != nil && e.owner.rt.handleChecks {
+		if rt := e.owner.rt; rt.painting && rt.paintingExit > 0 {
+			return nil
+		}
 		e.expired()
 	}
 	return n

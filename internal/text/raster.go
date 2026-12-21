@@ -495,7 +495,7 @@ func (s *System) TextParams() scene.TextParams {
 // alloc finds lasting room in an atlas, recycling stale glyphs in-place
 // before falling back to MakeRoom/Repack.
 const (
-	minColorAtlasSize = 1024
+	minColorAtlasSize = 2048
 	minMaskAtlasSize  = 512
 )
 
