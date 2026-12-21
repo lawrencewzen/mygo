@@ -1352,3 +1352,89 @@ func TestLookDirtyRetainedLayerDuringInFrameAsksBuild(t *testing.T) {
 			inFrameAsked, lookDue, entry.dirty)
 	}
 }
+
+// TestProgrammaticScrollDirtiesRetainLayer verifies that calling
+// ListState.ScrollTo or ScrollState.ScrollTo on a widget inside a HIT
+// RetainLayer dirties the layer so the next frame rebuilds and applies the
+// scroll instead of hitting stale cached UI.
+func TestProgrammaticScrollDirtiesRetainLayer(t *testing.T) {
+	t.Run("ListState.ScrollTo", func(t *testing.T) {
+		var ls ListState
+		ls.Retain = 10
+		builds := 0
+		var layerNode *node
+		tt := coreNewTester(func(c *context) {
+			ctx := makeContext(c)
+			el := RetainLayer(ctx, "prog-list-pane", LayerSpec{
+				Rev:      1,
+				W:        200,
+				H:        100,
+				OpaqueBG: RGB(255, 255, 255),
+			}, func(c *Context) {
+				builds++
+				List(c, &ls, 40).Grow(1).Rows(func(row ListRow) {
+					Box(row.Context).Height(25).Children(func() {
+						Textf(row.Context, "row %d", row.Index)
+					})
+				})
+			})
+			layerNode = el.node()
+		}, 200, 100)
+
+		tt.Frame()
+		tt.Frame()
+		entry := tt.rt.retainedLayers[layerNode.id]
+		if entry == nil || !entry.hit {
+			t.Fatal("expected HIT RetainLayer on frame 2")
+		}
+		buildsBefore := builds
+		ls.ScrollTo(20, Start)
+		tt.Frame()
+		if builds != buildsBefore+1 {
+			t.Fatalf("expected MISS rebuild after ListState.ScrollTo, builds %d -> %d", buildsBefore, builds)
+		}
+		first, _ := ls.PeekVisible()
+		if first < 18 {
+			t.Fatalf("expected list scrolled near row 20, got first=%d", first)
+		}
+	})
+
+	t.Run("ScrollState.ScrollTo", func(t *testing.T) {
+		var ss ScrollState
+		builds := 0
+		var layerNode *node
+		tt, now := clockTester(func(c *context) {
+			ctx := makeContext(c)
+			el := RetainLayer(ctx, "prog-scroll-pane", LayerSpec{
+				Rev:      1,
+				W:        200,
+				H:        100,
+				OpaqueBG: RGB(255, 255, 255),
+			}, func(c *Context) {
+				builds++
+				Scroll(c).Size(200, 100).TrackScroll(&ss).Children(func() {
+					Box(c).Size(200, 1000).Shrink(0)
+				})
+			})
+			layerNode = el.node()
+		}, 200, 100)
+
+		tt.Frame()
+		tt.Frame()
+		entry := tt.rt.retainedLayers[layerNode.id]
+		if entry == nil || !entry.hit {
+			t.Fatal("expected HIT RetainLayer on frame 2")
+		}
+		buildsBefore := builds
+		ss.ScrollTo(0, 400, Animation{Duration: 100 * time.Millisecond, Ease: Linear})
+		tt.Frame()
+		if builds == buildsBefore {
+			t.Fatalf("expected MISS rebuild after ScrollState.ScrollTo, builds stayed %d", builds)
+		}
+		*now = now.Add(150 * time.Millisecond)
+		tt.Frame()
+		if ss.Y < 399 {
+			t.Fatalf("expected ScrollState scrolled to 400, got Y=%v", ss.Y)
+		}
+	})
+}

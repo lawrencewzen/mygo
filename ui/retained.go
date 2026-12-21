@@ -723,6 +723,7 @@ func (rt *engine) lookDirtyRetainedLayer(id uint64) {
 	if needRebuild {
 		if rt.inFrame {
 			rt.repaintDue = time.Time{}
+			rt.animating = true
 			rt.askBuild()
 		} else {
 			rt.requestFrame()
@@ -792,6 +793,21 @@ func (rt *engine) keepRetainedAlive(entry *retainedEntry) {
 			rt.nbuilt++
 		}
 		rt.keepRetainedAlive(ch)
+	}
+}
+
+// dirtyRetained marks any RetainLayer containing r's bound element(s) dirty
+// so programmatic changes (such as ListState.ScrollTo or ScrollState.ScrollTo)
+// rebuild the layer on the next frame instead of silently hitting stale UI.
+func (r *Handle) dirtyRetained() {
+	if r == nil || r.state == nil {
+		return
+	}
+	for _, b := range r.state.bindings {
+		if b.closed || b.window == nil || b.window.rt == nil {
+			continue
+		}
+		b.window.rt.dirtyRetainedLayer(b.id)
 	}
 }
 
@@ -978,11 +994,6 @@ func (rt *engine) shiftRetainedLayer(entry *retainedEntry, dx, dy float32) {
 		entry.labels[i].r.X += dx
 		entry.labels[i].r.Y += dy
 	}
-	for _, id := range entry.keptIDs {
-		if rt.states[id] != nil {
-			rt.keepID(id)
-		}
-	}
 	for _, ch := range entry.children {
 		if ch == nil {
 			continue
@@ -1065,12 +1076,7 @@ func (rt *engine) appendRetainedTexts(root *node) {
 			rt.texts = append(rt.texts, entry.texts...)
 			return
 		}
-		for _, id := range entry.keptIDs {
-		if rt.states[id] != nil {
-			rt.keepID(id)
-		}
-	}
-	for _, ch := range entry.children {
+		for _, ch := range entry.children {
 			if ch != nil {
 				walk(ch)
 			}

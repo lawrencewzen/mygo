@@ -1116,11 +1116,6 @@ func (r *Renderer) drawFrame(s *scene.Scene) (bool, error) {
 			part, r.redrew = &r.part, redrewPart
 		}
 	}
-	if r.ctx != 0 {
-		if q := r.cost.begin(r.ctx); q != nil {
-			defer r.cost.end(r.ctx, q)
-		}
-	}
 	if err := r.syncAtlas(&r.mask, s.MaskAtlas, formatR8Unorm); err != nil {
 		return false, err
 	}
@@ -1387,6 +1382,11 @@ func (r *Renderer) drawBuilt(s *scene.Scene, b *gpu.Builder, rtv uintptr, part *
 		call(r.ctx1, ctx1ClearView, rtv, uintptr(unsafe.Pointer(&clear[0])), uintptr(unsafe.Pointer(&areas[0])), uintptr(len(areas)))
 	} else {
 		r.clearWhole(rtv, s, clear)
+	}
+	if rtv == r.rtv {
+		if q := r.cost.begin(ctx); q != nil {
+			defer r.cost.end(ctx, q)
+		}
 	}
 	call(ctx, ctxRSSetState, r.raster)
 	call(ctx, ctxIASetPrimitiveTopology, topologyTriangleStrip)

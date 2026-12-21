@@ -463,15 +463,17 @@ type System struct {
 
 	// Layouts are kept by recency within a memory budget, not by how
 	// many frames a scrolling window has drawn.
-	layouts          map[Params]*cached
-	oldest, newest   *cached
-	layoutBytes      int
-	transientLayouts map[Params]*cached
-	tOldest, tNewest *cached
-	atlasGen         atomic.Uint64
-	evictFrame       atomic.Uint64
-	frameAtomic      atomic.Uint64
-	frame            uint64
+	layouts           map[Params]*cached
+	oldest, newest    *cached
+	layoutBytes       int
+	transientLayouts  map[Params]*cached
+	tOldest, tNewest  *cached
+	atlasGen          atomic.Uint64
+	evictFrame        atomic.Uint64
+	frameAtomic       atomic.Uint64
+	frame             uint64
+	lastPreEvictColor uint64
+	lastPreEvictMask  uint64
 	// made counts the layouts made (LayoutsMade), and gen the times the
 	// system forgot its layouts (Generation).
 	made, gen uint64
@@ -1027,10 +1029,12 @@ func (s *System) EndFrame() {
 	s.frameAtomic.Store(s.frame)
 	s.MaskAtlas.AdvanceFrame()
 	s.ColorAtlas.AdvanceFrame()
-	if s.ColorAtlas.NeedsPreEvict() {
+	if s.frame >= s.lastPreEvictColor+16 && s.ColorAtlas.NeedsPreEvict() {
+		s.lastPreEvictColor = s.frame
 		s.evictOldGlyphs(true, s.ColorAtlas, s.ColorAtlas.W*s.ColorAtlas.H/16)
 	}
-	if s.MaskAtlas.NeedsPreEvict() {
+	if s.frame >= s.lastPreEvictMask+16 && s.MaskAtlas.NeedsPreEvict() {
+		s.lastPreEvictMask = s.frame
 		s.evictOldGlyphs(false, s.MaskAtlas, s.MaskAtlas.W*s.MaskAtlas.H/16)
 	}
 	if k, ok := s.eng.(shapingKeeper); ok {

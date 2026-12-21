@@ -51,6 +51,7 @@ func (s *ScrollState) ScrollTo(x, y float32, a Animation) {
 		s.glide = &scrollGlide{}
 	}
 	s.glide.to, s.glide.a, s.glide.moved = [2]float32{x, y}, a, true
+	s.dirtyRetained()
 }
 
 // Scrolling reports whether the container is currently scrolling via ScrollTo,

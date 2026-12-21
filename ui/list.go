@@ -397,6 +397,7 @@ type followMark struct {
 func (s *ListState) ScrollTo(row int, align Align) {
 	s.req = listRequest{set: true, row: row, align: align}
 	s.scrolled = true
+	s.dirtyRetained()
 }
 
 // ScrollIntoView scrolls the list as little as shows row whole, as
@@ -404,6 +405,7 @@ func (s *ListState) ScrollTo(row int, align Align) {
 func (s *ListState) ScrollIntoView(row int) {
 	s.req = listRequest{set: true, row: row, near: true}
 	s.scrolled = true
+	s.dirtyRetained()
 }
 
 // ScrollToEnd scrolls the list to its end, where FollowEnd follows it
@@ -411,6 +413,7 @@ func (s *ListState) ScrollIntoView(row int) {
 func (s *ListState) ScrollToEnd() {
 	s.req = listRequest{set: true, end: true}
 	s.scrolled = true
+	s.dirtyRetained()
 }
 
 // reveal scrolls as little as shows row, as ScrollIntoView does, for the

@@ -154,10 +154,11 @@ func (a *Atlas) AdvanceFrame() {
 func (a *Atlas) FreeCount() int { return a.freeCount }
 
 // NeedsPreEvict reports whether lasting shelves are approaching capacity while
-// recycled free buckets remain sparse, so callers can pre-evict stale glyphs
-// into the deferred free queue before Alloc hits a full atlas.
+// recycled and pending-free slots remain sparse, so callers can pre-evict
+// stale glyphs into the deferred free queue before Alloc hits a full atlas.
 func (a *Atlas) NeedsPreEvict() bool {
-	return a.bottom >= a.H*3/4 && a.freeCount < maxAtlasFreeSlots/4
+	avail := a.freeCount + len(a.pendingFree[0]) + len(a.pendingFree[1])
+	return a.bottom >= a.H*7/8 && avail < 256
 }
 
 func (a *Atlas) clearFree() {
