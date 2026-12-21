@@ -33,6 +33,7 @@ func (rt *engine) event(ev platform.SurfaceEvent) (taken bool) {
 	}
 	var trackMoveRedraw bool
 	var prevCursor Cursor
+	prevFocused := rt.focused
 	switch ev.Kind {
 	case platform.SurfaceFrame:
 	case platform.PointerMove, platform.PointerLeave:
@@ -219,6 +220,10 @@ func (rt *engine) event(ev platform.SurfaceEvent) (taken bool) {
 		}
 	}
 	if len(rt.retainedLayers) > 0 {
+		if rt.focused != prevFocused {
+			rt.dirtyRetainedLayer(prevFocused)
+			rt.dirtyRetainedLayer(rt.focused)
+		}
 		switch ev.Kind {
 		case platform.PointerDown, platform.PointerUp, platform.PointerCancel, platform.WebViewPress:
 			if rt.pressed != nil {
@@ -256,7 +261,7 @@ func (rt *engine) event(ev platform.SurfaceEvent) (taken bool) {
 			if rt.focused != 0 {
 				rt.dirtyRetainedLayer(rt.focused)
 			}
-		case platform.FileDrop, platform.DataDrop, platform.AccessAction:
+		case platform.FileDragOver, platform.DataDragOver, platform.FileDrop, platform.DataDrop, platform.AccessAction:
 			rt.dirtyAllRetainedLayers()
 		}
 	}
@@ -275,15 +280,26 @@ func (rt *engine) hitChain(x, y float32) []uint64 { return rt.appendHitChain(nil
 
 // appendHitChain appends hitChain(x, y) to chain.
 func (rt *engine) appendHitChain(chain []uint64, x, y float32) []uint64 {
+	return rt.appendHitChainFiltered(chain, x, y, false, false)
+}
+
+func (rt *engine) appendHitChainFiltered(chain []uint64, x, y float32, scrolled, builtOnly bool) []uint64 {
 	hasLayers := len(rt.retainedLayers) > 0
 	for i := len(rt.hits) - 1; i >= 0; i-- {
 		h := &rt.hits[i]
-		if !rt.contains(h.st, h.r, x, y) {
+		if builtOnly && (h.st.seen != rt.frame || h.st.pass != rt.pass) {
+			continue
+		}
+		if scrolled {
+			if !rt.containsScrolled(h.st, h.r, x, y, true) {
+				continue
+			}
+		} else if !rt.contains(h.st, h.r, x, y) {
 			continue
 		}
 		if hasLayers {
-			if entry := rt.retainedLayers[h.st.id]; entry != nil && entry.active {
-				if c, ok := rt.hitRetained(entry, x, y, chain); ok {
+			if entry, ok := rt.isRetainedActive(h.st.id); ok {
+				if c, ok := rt.hitRetained(entry, x, y, scrolled, builtOnly, chain); ok {
 					return c
 				}
 				if h.flags&flagPassThrough != 0 {
@@ -428,19 +444,7 @@ func (rt *engine) rehoverScrollCheck() (chain []uint64, update, needBuild bool) 
 		}
 		rt.scrollShiftGen = 1
 		defer func() { rt.scrollShiftGen = 0 }()
-		for i := len(rt.hits) - 1; i >= 0; i-- {
-			h := &rt.hits[i]
-			if !rt.containsScrolled(h.st, h.r, rt.pointerX, rt.pointerY, true) {
-				continue
-			}
-			for s := h.st; s != nil; s = rt.states[s.parent] {
-				chain = append(chain, s.id)
-				if s.parent == 0 {
-					break
-				}
-			}
-			break
-		}
+		chain = rt.appendHitChainFiltered(chain, rt.pointerX, rt.pointerY, true, false)
 	}
 	build, _ := rt.hoverNeeds(rt.hover, chain)
 	return chain, true, build
@@ -462,19 +466,7 @@ func (rt *engine) unhoverGone() bool {
 		return false
 	}
 	chain := rt.chain[:0]
-	for i := len(rt.hits) - 1; i >= 0; i-- {
-		h := &rt.hits[i]
-		if !built(h.st) || !rt.contains(h.st, h.r, rt.pointerX, rt.pointerY) {
-			continue
-		}
-		for s := h.st; s != nil; s = rt.states[s.parent] {
-			chain = append(chain, s.id)
-			if s.parent == 0 {
-				break
-			}
-		}
-		break
-	}
+	chain = rt.appendHitChainFiltered(chain, rt.pointerX, rt.pointerY, false, true)
 	old := rt.hover
 	if slices.Equal(chain, old) {
 		rt.chain = chain[:0]
@@ -513,19 +505,7 @@ func (rt *engine) hoverScrolled() {
 	}
 	rt.scrollShiftGen = 1
 	defer func() { rt.scrollShiftGen = 0 }()
-	for i := len(rt.hits) - 1; i >= 0; i-- {
-		h := &rt.hits[i]
-		if !rt.containsScrolled(h.st, h.r, rt.pointerX, rt.pointerY, true) {
-			continue
-		}
-		for s := h.st; s != nil; s = rt.states[s.parent] {
-			chain = append(chain, s.id)
-			if s.parent == 0 {
-				break
-			}
-		}
-		break
-	}
+	chain = rt.appendHitChainFiltered(chain, rt.pointerX, rt.pointerY, true, false)
 	old := rt.hover
 	if !rt.setHover(chain) {
 		rt.chain = chain[:0]
@@ -901,6 +881,7 @@ func (rt *engine) pointerUp(button, clicks int, canceled bool) {
 		clicks = rt.pressClicks // the engine's, which may have started over
 	}
 	if s := rt.scrollDrag.st; s != nil {
+		rt.dirtyRetainedLayer(s.id)
 		rt.scrollDrag.st = nil
 		if s.snap != nil {
 			// Let go, it rests at the nearest place.
@@ -1212,12 +1193,14 @@ func (rt *engine) scrollKey(mods Modifiers, key Key) bool {
 		if moved, took := rt.snapNotch(s, dx, dy); took {
 			// To the next place of a container that snaps.
 			if moved {
+				rt.dirtyRetainedLayer(s.id)
 				s.barFade.Wake(rt.now())
 				return true
 			}
 			continue
 		}
 		if scrollBy(s, dx, dy) {
+			rt.dirtyRetainedLayer(s.id)
 			s.barFade.Wake(rt.now())
 			rt.requestFrame()
 			return true

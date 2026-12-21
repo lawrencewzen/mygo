@@ -96,8 +96,19 @@ func (p *Painter) paintEffect(e *node) bool {
 	// shows. Pure blur layers reuse keptLayer so their content is drawn
 	// once and shadow margins are included on the first pass.
 	keeper := e.cache
+	if keeper != nil {
+		if pt, ok := keeper.(interface{ passThrough() bool }); ok && pt.passThrough() {
+			return false
+		}
+	}
 	if keeper == nil && e.effect == nil && blur > 0 {
 		keeper = keptLayer{}
+	}
+	exactOpaque := false
+	if keeper != nil {
+		if op, ok := keeper.(interface{ opaqueLayer() bool }); ok && op.opaqueLayer() {
+			exactOpaque = true
+		}
 	}
 	content, view := box, Rect{}
 	if e.effect == nil {
@@ -108,9 +119,14 @@ func (p *Painter) paintEffect(e *node) bool {
 		if keeper != nil {
 			content, view = keeper.area(e), everywhere
 		}
-		content = p.inkArea(e, content)
+		if !exactOpaque {
+			content = p.inkArea(e, content)
+		}
 	}
-	from := grown(content)
+	from := content
+	if !exactOpaque {
+		from = grown(content)
+	}
 	if box.W <= 0 || box.H <= 0 || !p.visible(from, 4) {
 		return true
 	}
@@ -141,7 +157,7 @@ func (p *Painter) paintEffect(e *node) bool {
 		} else {
 			cv.drawPart(p, s, w, h, render)
 		}
-		if hit || e.effect != nil || again {
+		if hit || exactOpaque || e.effect != nil || again {
 			break
 		}
 		// What it painted beyond the layer, as a shadow or a blur inside
@@ -168,15 +184,29 @@ func (p *Painter) paintEffect(e *node) bool {
 // of from, an area of e's own space, on the grid of s pixels a DIP: their
 // corner and their size, or a nil canvas when too large to render apart.
 func (p *Painter) layer(e *node, from Rect, s float32) (cv *Canvas, x0, y0 float32, w, h int) {
-	x0 = float32(math.Floor(float64(from.X * s)))
-	y0 = float32(math.Floor(float64(from.Y * s)))
-	if e.cache != nil || (e.effect == nil && e.effectiveBlur() > 0) {
-		w = int(math.Ceil(float64(from.W*s))) + 1
-		h = int(math.Ceil(float64(from.H*s))) + 1
-	} else {
-		x1 := float32(math.Ceil(float64((from.X + from.W) * s)))
-		y1 := float32(math.Ceil(float64((from.Y + from.H) * s)))
+	exactOpaque := false
+	if e.cache != nil {
+		if op, ok := e.cache.(interface{ opaqueLayer() bool }); ok && op.opaqueLayer() {
+			exactOpaque = true
+		}
+	}
+	if exactOpaque {
+		x0 = round(from.X * s)
+		y0 = round(from.Y * s)
+		x1 := round((from.X + from.W) * s)
+		y1 := round((from.Y + from.H) * s)
 		w, h = int(x1-x0), int(y1-y0)
+	} else {
+		x0 = float32(math.Floor(float64(from.X * s)))
+		y0 = float32(math.Floor(float64(from.Y * s)))
+		if e.cache != nil || (e.effect == nil && e.effectiveBlur() > 0) {
+			w = int(math.Ceil(float64(from.W*s))) + 1
+			h = int(math.Ceil(float64(from.H*s))) + 1
+		} else {
+			x1 := float32(math.Ceil(float64((from.X + from.W) * s)))
+			y1 := float32(math.Ceil(float64((from.Y + from.H) * s)))
+			w, h = int(x1-x0), int(y1-y0)
+		}
 	}
 	if w <= 0 || h <= 0 || w > maxEffectLayer || h > maxEffectLayer {
 		return nil, 0, 0, 0, 0

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"slices"
+	"time"
 
 	"github.com/egoist/mygo/internal/scene"
 )
@@ -19,7 +20,9 @@ type LayerSpec struct {
 	W, H float32
 	// OpaqueBG, when A == 255, clears the offscreen canvas to OpaqueBG and
 	// paints with opaque=true so Windows ClearType subpixel antialiasing is
-	// preserved inside the layer.
+	// preserved inside the layer. The offscreen layer is clipped tightly to
+	// the element's snapped box so opaque background pixels never bleed onto
+	// neighboring panes or dividers.
 	OpaqueBG Color
 	// Hole enables pass-through mode for panels hosting native surfaces
 	// (such as WebView2 or WPS HWNDs). The layer still acts as a relayout
@@ -29,10 +32,10 @@ type LayerSpec struct {
 
 // retainedEntry holds the cross-frame cache for a single RetainLayer.
 type retainedEntry struct {
-	id     uint64
-	active bool // true when committed as a retained layer in the latest frame
-	valid  bool // true once at least one MISS frame has been painted
-	hit    bool // true when the current frame skipped buildFn/layout/paint
+	id          uint64
+	activeFrame uint64 // rt.frame on which this entry was built as a RetainLayer
+	valid       bool   // true once at least one MISS frame has been painted
+	hit         bool   // true when the current frame skipped buildFn/layout/paint
 
 	// Cache key captured on the last MISS frame.
 	rev        uint64
@@ -45,21 +48,28 @@ type retainedEntry struct {
 	textParams scene.TextParams
 
 	// Geometry and cached offscreen canvas.
-	canvas     *Canvas
-	lastArea   Rect
-	lastX      float32
-	lastY      float32
-	ox, oy     float32 // world origin that entry.hits are relative to
-	hadAnim    bool
-	dirty      bool
-	lookDirty  bool
-	dirtyFrame uint64
+	canvas        *Canvas
+	lastArea      Rect
+	lastX         float32
+	lastY         float32
+	lastClip      Rect
+	lastWorld     scene.Affine
+	ox, oy        float32 // world origin that entry.hits are relative to
+	hadAnim       bool
+	wakeAt        time.Time
+	dirty         bool
+	lookDirty     bool
+	dirtyFrame    uint64
+	focusedWindow bool
 
 	// Flags describing what the retained subtree contained on last MISS.
-	hasHole       bool
-	hasFocus      bool
-	hasSelectable bool
-	hasTextInput  bool
+	hasHole           bool
+	hasOverlay        bool
+	hasKeptPages      bool
+	hasWindowShortcut bool
+	hasFocus          bool
+	hasSelectable     bool
+	hasTextInput      bool
 
 	// Retained subtree metadata for HIT replay & pruning protection.
 	states      []*state
@@ -68,6 +78,9 @@ type retainedEntry struct {
 	focusOrder  []uint64
 	focusScopes []focusScope
 	labels      []labelNode
+	regs        []shortcutReg
+	texts       []*state
+	groups      []groupEntry
 
 	// Slice markers used during commitElement on MISS.
 	hitStart   int
@@ -81,13 +94,31 @@ type retainedEntry struct {
 	missKeeper retainedKeeper
 }
 
+type groupEntry struct {
+	id   uint64
+	info groupInfo
+}
+
 // retainedKeeper implements layerKeeper for a RetainLayer node.
 type retainedKeeper struct {
 	entry *retainedEntry
 	hit   bool
 }
 
+func (rk *retainedKeeper) opaqueLayer() bool {
+	return rk.entry != nil && rk.entry.opaqueBG.A == 255
+}
+
+func (rk *retainedKeeper) passThrough() bool {
+	return rk.entry != nil && rk.entry.hasHole
+}
+
 func (rk *retainedKeeper) area(e *node) Rect {
+	if rk.entry != nil && rk.entry.opaqueBG.A == 255 {
+		a := Rect{e.x, e.y, e.w, e.h}
+		rk.entry.lastArea = a
+		return a
+	}
 	if rk.hit && rk.entry != nil && rk.entry.valid {
 		a := rk.entry.lastArea
 		dx := e.x - rk.entry.lastX
@@ -103,9 +134,20 @@ func (rk *retainedKeeper) area(e *node) Rect {
 
 func (rk *retainedKeeper) draw(cv *Canvas, p *Painter, scale float32, w, h int, ox, oy float32, view Rect, fn func(cp *Painter)) bool {
 	entry := rk.entry
+	if entry != nil && entry.hasHole {
+		return false
+	}
 	if rk.hit && entry != nil && entry.valid && entry.canvas == cv && cv.cache != nil && cv.cache.painted {
-		// Cache hit: skip cv.paint, scene diff, and GPU re-upload; the caller
-		// emits a single OpImage quad referencing the existing canvas texture.
+		cc := cv.cache
+		if cc.w == w && cc.h == h && cc.scale == scale {
+			// Cache hit: skip cv.paint, scene diff, and GPU re-upload; the caller
+			// emits a single OpImage quad referencing the existing canvas texture.
+			return true
+		}
+		// Dimensions or scale diverged (e.g. ancestor transform scaling):
+		// schedule a full rebuild next frame so the subtree paints crisply.
+		p.rt.dirtyRetainedLayer(entry.id)
+		p.rt.requestFrame()
 		return true
 	}
 	// On MISS we force a fresh canvas paint (hasVer=false) so an input/hover
@@ -114,7 +156,8 @@ func (rk *retainedKeeper) draw(cv *Canvas, p *Painter, scale float32, w, h int, 
 	kl.draw(cv, p, scale, w, h, ox, oy, view, fn)
 	if entry != nil {
 		entry.canvas = cv
-		entry.hadAnim = cv.cache != nil && cv.cache.hadAnim
+		// Preserve build-time animation flags (e.g. Transition / Spring).
+		entry.hadAnim = entry.hadAnim || (cv.cache != nil && cv.cache.hadAnim)
 		if p.owner != nil {
 			entry.lastX, entry.lastY = p.owner.x, p.owner.y
 		}
@@ -150,7 +193,7 @@ func RetainLayer(c *Context, key any, spec LayerSpec, buildFn func(c *Context)) 
 		if entry := rt.retainedLayers[e.id]; entry != nil {
 			entry.hasHole = true
 			entry.valid = false
-			entry.active = false
+			entry.activeFrame = 0
 		}
 		if buildFn != nil {
 			e.Children(func() { buildFn(c) })
@@ -159,7 +202,7 @@ func RetainLayer(c *Context, key any, spec LayerSpec, buildFn func(c *Context)) 
 	}
 
 	entry := rt.ensureRetainedLayer(e.id)
-	entry.active = true
+	entry.activeFrame = rt.frame
 	entry.hit = false
 	entry.opaqueBG = spec.OpaqueBG
 
@@ -168,17 +211,27 @@ func RetainLayer(c *Context, key any, spec LayerSpec, buildFn func(c *Context)) 
 		entry.hit = true
 		e.cache = &entry.hitKeeper
 		rt.keepRetainedAlive(entry)
+		// Replay shortcut registrations so shortcuts inside HIT layers stay live.
+		if len(entry.regs) > 0 {
+			rt.nextRegs = append(rt.nextRegs, entry.regs...)
+		}
 		return wrapElement(e)
 	}
 
-	// Cache miss: clear dirty markers and rebuild the subtree.
+	// Cache miss: invalidate immediately (only drawn MISS frames restore valid=true)
+	// so multi-pass rebuilds or offscreen skips can never falsely hit stale pixels.
+	entry.valid = false
 	entry.dirty = false
 	entry.lookDirty = false
+	entry.hasOverlay = false
+	entry.hasKeptPages = false
+	entry.hasHole = false
 	entry.rev = spec.Rev
 	entry.w = spec.W
 	entry.h = spec.H
 	entry.scale = rt.painted[2]
 	entry.opaqueBG = spec.OpaqueBG
+	entry.focusedWindow = rt.windowFocused
 	if raw.theme != nil {
 		entry.theme = *raw.theme
 	} else {
@@ -189,12 +242,55 @@ func RetainLayer(c *Context, key any, spec LayerSpec, buildFn func(c *Context)) 
 	entry.textParams = rt.text.TextParams()
 	e.cache = &entry.missKeeper
 
-	animBefore := rt.animating
+	// Isolate build-time animation & timer flags for this layer, then merge back.
+	savedAnim := rt.animating
+	savedWake := rt.wakeAt
+	rt.animating = false
+	rt.wakeAt = time.Time{}
+	regsBefore := len(rt.nextRegs)
+	actionsBefore := len(rt.actions)
+	keptBefore := len(rt.kept)
+	overlayBefore := overlayChildCount(rt.c.overlay)
+
 	if buildFn != nil {
 		e.Children(func() { buildFn(c) })
 	}
-	entry.hadAnim = !animBefore && rt.animating
+
+	buildAnim := rt.animating
+	layerWake := rt.wakeAt
+	rt.animating = savedAnim || buildAnim
+	if !savedWake.IsZero() && (layerWake.IsZero() || savedWake.Before(layerWake)) {
+		rt.wakeAt = savedWake
+	} else {
+		rt.wakeAt = layerWake
+	}
+	entry.hadAnim = buildAnim
+	entry.wakeAt = layerWake
+	entry.hasOverlay = overlayChildCount(rt.c.overlay) > overlayBefore
+	entry.hasKeptPages = len(rt.kept) > keptBefore
+
+	// Capture shortcuts registered inside this layer (both Element/Context
+	// registrations in rt.nextRegs and OnWindowShortcut actions in rt.actions).
+	entry.regs = entry.regs[:0]
+	entry.hasWindowShortcut = false
+	if len(rt.nextRegs) > regsBefore {
+		entry.regs = append(entry.regs, rt.nextRegs[regsBefore:]...)
+	}
+	for i := actionsBefore; i < len(rt.actions); i++ {
+		a := rt.actions[i]
+		if a.kind == actionWindowShortcut {
+			entry.hasWindowShortcut = true
+			entry.regs = append(entry.regs, shortcutReg{id: 0, mods: a.mods, key: a.key})
+		}
+	}
 	return wrapElement(e)
+}
+
+func overlayChildCount(ov *node) int {
+	if ov == nil {
+		return 0
+	}
+	return ov.nchild
 }
 
 // CacheOpaque is like Cache, but clears the offscreen layer to bg (when
@@ -216,9 +312,9 @@ func (e Element) CacheOpaqueVersion(ver uint64, bg Color) Element {
 }
 
 // RelayoutBoundary marks e as a strict relayout boundary. When e has explicit
-// fixed size (Width/Height in DIPs or percent), volatility inside e (such as
-// a List or text input) stops at e and does not invalidate e's parent or
-// siblings in the layout cache.
+// fixed size (Width/Height in DIPs or percent against a definite parent),
+// volatility inside e (such as a List or text input) stops at e and does not
+// invalidate e's parent or siblings in the layout cache.
 func (e Element) RelayoutBoundary() Element {
 	if n := e.lookup(); n != nil {
 		n.RelayoutBoundary()
@@ -226,20 +322,21 @@ func (e Element) RelayoutBoundary() Element {
 	return e
 }
 
-// RelayoutBoundary marks the node as a strict relayout boundary.
+// RelayoutBoundary marks the node as a strict relayout boundary for the
+// current frame.
 func (e *node) RelayoutBoundary() *node {
 	if e != nil && e.c != nil && e.c.rt != nil {
 		rt := e.c.rt
 		if rt.relayoutBounds == nil {
-			rt.relayoutBounds = make(map[uint64]bool)
+			rt.relayoutBounds = make(map[uint64]uint64)
 		}
-		rt.relayoutBounds[e.id] = true
+		rt.relayoutBounds[e.id] = rt.frame
 	}
 	return e
 }
 
 func (rt *engine) isRelayoutBoundary(id uint64) bool {
-	return len(rt.relayoutBounds) > 0 && rt.relayoutBounds[id]
+	return len(rt.relayoutBounds) > 0 && rt.relayoutBounds[id] == rt.frame
 }
 
 // isStrictRelayoutBoundary reports whether e is a relayout boundary whose
@@ -248,9 +345,23 @@ func (e *node) isStrictRelayoutBoundary() bool {
 	if !e.c.rt.isRelayoutBoundary(e.id) {
 		return false
 	}
-	wFixed := e.width.u == unitPx || e.width.u == unitPercent
-	hFixed := e.height.u == unitPx || e.height.u == unitPercent
-	return wFixed && hFixed
+	p := e.parent
+	if e.self == Baseline || (p != nil && p.align == Baseline) {
+		return false
+	}
+	wFixed := e.width.u == unitPx || (e.width.u == unitPercent && p != nil && (p.width.u == unitPx || p.parent == nil))
+	hFixed := e.height.u == unitPx || (e.height.u == unitPercent && p != nil && (p.height.u == unitPx || p.parent == nil))
+	if !wFixed || !hFixed {
+		return false
+	}
+	// Flex children without clipping/scrolling or explicit min sizes query
+	// child intrinsic sizes for automatic minimum sizing (layout.go:988-1005).
+	if p != nil && !p.grid && e.flags&flagClip != flagClip && !e.scrolls() {
+		if e.minW.set == 0 || e.minH.set == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (rt *engine) ensureRetainedLayer(id uint64) *retainedEntry {
@@ -267,14 +378,28 @@ func (rt *engine) ensureRetainedLayer(id uint64) *retainedEntry {
 	return entry
 }
 
+func (rt *engine) isRetainedActive(id uint64) (*retainedEntry, bool) {
+	if len(rt.retainedLayers) == 0 {
+		return nil, false
+	}
+	entry := rt.retainedLayers[id]
+	if entry == nil || entry.activeFrame != rt.frame {
+		return nil, false
+	}
+	return entry, true
+}
+
 func (rt *engine) canHitRetainedLayer(entry *retainedEntry, e *node, spec LayerSpec, th *Theme) bool {
 	if spec.Rev == 0 || spec.W <= 0 || spec.H <= 0 {
 		return false
 	}
-	if !entry.valid || entry.hasHole || entry.hadAnim || entry.dirty || entry.lookDirty {
+	if !entry.valid || entry.hasHole || entry.hasOverlay || entry.hasKeptPages || entry.hadAnim || entry.dirty || entry.lookDirty {
 		return false
 	}
 	if entry.dirtyFrame >= rt.frame {
+		return false
+	}
+	if !entry.wakeAt.IsZero() && !rt.c.now.Before(entry.wakeAt) {
 		return false
 	}
 	if entry.rev != spec.Rev || entry.w != spec.W || entry.h != spec.H || entry.opaqueBG != spec.OpaqueBG {
@@ -297,7 +422,17 @@ func (rt *engine) canHitRetainedLayer(entry *retainedEntry, e *node, spec LayerS
 		return false
 	}
 	// Global modes requiring live subtrees.
-	if rt.insp.open || rt.drag != nil || rt.incoming != nil || len(rt.exits) > 0 {
+	if rt.insp.open || rt.access || rt.drag != nil || rt.incoming != nil ||
+		len(rt.exits) > 0 || len(rt.bouncing) > 0 || len(rt.snapping) > 0 ||
+		len(rt.revealIDs) > 0 || len(rt.clickLater) > 0 || rt.pressEnded != nil {
+		return false
+	}
+	// Focus mismatch (e.g. focus moved into/out of layer or window focus changed).
+	focusedInLayer := rt.focused != 0 && (rt.focused == entry.id || rt.stateInLayer(rt.focused, entry.id))
+	if focusedInLayer != entry.hasFocus {
+		return false
+	}
+	if entry.hasFocus && entry.focusedWindow != rt.windowFocused {
 		return false
 	}
 	// Active text selection inside a layer with selectable text requires live nodes.
@@ -309,74 +444,6 @@ func (rt *engine) canHitRetainedLayer(entry *retainedEntry, e *node, spec LayerS
 		return false
 	}
 	return true
-}
-
-// rectsIntersect reports whether a and b share positive area.
-func rectsIntersect(a, b Rect) bool {
-	return a.W > 0 && a.H > 0 && b.W > 0 && b.H > 0 &&
-		a.X < b.X+b.W && a.X+a.W > b.X && a.Y < b.Y+b.H && a.Y+a.H > b.Y
-}
-
-// isNodeWithin reports whether n is ancestor or a descendant of ancestor.
-func isNodeWithin(n, ancestor *node) bool {
-	for cur := n; cur != nil; cur = cur.parent {
-		if cur == ancestor {
-			return true
-		}
-	}
-	return false
-}
-
-// scrollIntersectsNativeOrOverlay reports whether scrolling container e (with
-// visible/border rect scrollRect) overlaps or contains any active WebView,
-// native glass placement, or visible painted overlay element.
-func (rt *engine) scrollIntersectsNativeOrOverlay(e *node, scrollRect Rect) bool {
-	for i := range rt.webPlaces {
-		wp := &rt.webPlaces[i]
-		if wp.inert {
-			continue
-		}
-		if rectsIntersect(scrollRect, wp.clip) || isNodeWithin(wp.e, e) {
-			return true
-		}
-	}
-	for i := range rt.glassPlaces {
-		gp := &rt.glassPlaces[i]
-		gr := Rect{float32(gp.Clip.X), float32(gp.Clip.Y), float32(gp.Clip.W), float32(gp.Clip.H)}
-		if rectsIntersect(scrollRect, gr) {
-			return true
-		}
-	}
-	if ov := rt.c.overlay; ov != nil && nodePaintsInRect(ov, scrollRect) {
-		return true
-	}
-	return false
-}
-
-// nodePaintsInRect reports whether any visible descendant of n draws pixels
-// overlapping target.
-func nodePaintsInRect(n *node, target Rect) bool {
-	for ch := n.first; ch != nil; ch = ch.next {
-		if ch.hidden || ch.flags&flagInvisible != 0 {
-			continue
-		}
-		paints := ch.fill != fillColor || ch.bg.A > 0 || ch.hasBorder() || len(ch.shadows) > 0 ||
-			ch.kind != kindBox || ch.paintFn != nil || ch.paintAfterFn != nil ||
-			ch.webView != nil || ch.effect != nil || ch.blur > 0
-		if paints {
-			r := Rect{ch.ink[0], ch.ink[1], ch.ink[2] - ch.ink[0], ch.ink[3] - ch.ink[1]}
-			if !finite(r.W) || !finite(r.H) || r.W <= 0 || r.H <= 0 {
-				r = ch.visualRect(Rect{ch.x, ch.y, ch.w, ch.h})
-			}
-			if rectsIntersect(r, target) {
-				return true
-			}
-		}
-		if nodePaintsInRect(ch, target) {
-			return true
-		}
-	}
-	return false
 }
 
 func (rt *engine) layerHasPendingEvent(entry *retainedEntry) bool {
@@ -404,10 +471,100 @@ func (rt *engine) layerHasPendingEvent(entry *retainedEntry) bool {
 		return true
 	}
 	if len(rt.keys) > 0 || len(rt.retried) > 0 {
-		for _, r := range rt.regs {
+		for _, r := range entry.regs {
 			if r.id == entry.id || rt.stateInLayer(r.id, entry.id) {
 				return true
 			}
+		}
+	}
+	if len(rt.delivered) > 0 {
+		for _, r := range rt.delivered {
+			if r.id == entry.id || rt.stateInLayer(r.id, entry.id) {
+				return true
+			}
+			if r.id == 0 && entry.hasWindowShortcut {
+				for _, reg := range entry.regs {
+					if reg.id == 0 && reg.mods == r.mods && reg.key == r.key {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// rectsIntersect reports whether a and b share positive area.
+func rectsIntersect(a, b Rect) bool {
+	return a.W > 0 && a.H > 0 && b.W > 0 && b.H > 0 &&
+		a.X < b.X+b.W && a.X+a.W > b.X && a.Y < b.Y+b.H && a.Y+a.H > b.Y
+}
+
+// isNodeWithin reports whether n is ancestor or a descendant of ancestor.
+func isNodeWithin(n, ancestor *node) bool {
+	for cur := n; cur != nil; cur = cur.parent {
+		if cur == ancestor {
+			return true
+		}
+	}
+	return false
+}
+
+// scrollIntersectsNativeOrOverlay reports whether scrolling container e (with
+// visible/border rect scrollRect) overlaps or contains any active WebView,
+// native glass placement, or visible/anchored overlay element.
+func (rt *engine) scrollIntersectsNativeOrOverlay(e *node, scrollRect Rect) bool {
+	for i := range rt.webPlaces {
+		wp := &rt.webPlaces[i]
+		if isNodeWithin(wp.e, e) {
+			return true
+		}
+		if !wp.inert && rectsIntersect(scrollRect, wp.clip) {
+			return true
+		}
+	}
+	for i := range rt.glassPlaces {
+		gp := &rt.glassPlaces[i]
+		gr := Rect{float32(gp.Clip.X), float32(gp.Clip.Y), float32(gp.Clip.W), float32(gp.Clip.H)}
+		if rectsIntersect(scrollRect, gr) {
+			return true
+		}
+	}
+	if ov := rt.c.overlay; ov != nil && nodeBlocksScroll(ov, e, scrollRect) {
+		return true
+	}
+	return false
+}
+
+// nodeBlocksScroll reports whether any visible descendant of n draws pixels
+// overlapping target or is anchored/popover-attached inside scrollNode.
+func nodeBlocksScroll(n, scrollNode *node, target Rect) bool {
+	for ch := n.first; ch != nil; ch = ch.next {
+		if ch.hidden || ch.flags&flagInvisible != 0 {
+			continue
+		}
+		if ch.popover != nil && isNodeWithin(ch.popover, scrollNode) {
+			return true
+		}
+		if ch.attach != 0 && ch.parent != nil && isNodeWithin(ch.parent, scrollNode) {
+			return true
+		}
+		paints := ch.fill != fillColor || ch.bg.A > 0 || ch.hasBorder() || len(ch.shadows) > 0 ||
+			ch.kind != kindBox || ch.paintFn != nil || ch.paintAfterFn != nil ||
+			ch.webView != nil || ch.effect != nil || ch.blur > 0 ||
+			ch.material != nil || ch.styleFn != nil ||
+			ch.effectiveBlur() > 0 || (ch.st != nil && ch.st.trec != nil)
+		if paints {
+			r := Rect{ch.ink[0], ch.ink[1], ch.ink[2] - ch.ink[0], ch.ink[3] - ch.ink[1]}
+			if !finite(r.W) || !finite(r.H) || r.W <= 0 || r.H <= 0 {
+				r = ch.visualRect(Rect{ch.x, ch.y, ch.w, ch.h})
+			}
+			if rectsIntersect(r, target) {
+				return true
+			}
+		}
+		if nodeBlocksScroll(ch, scrollNode, target) {
+			return true
 		}
 	}
 	return false
@@ -453,21 +610,32 @@ func (rt *engine) dirtyRetainedLayer(id uint64) {
 }
 
 // lookDirtyRetainedLayer marks the retained layer containing id (or id itself)
-// as needing a hover-look repaint on its next frame.
+// as needing a hover-look repaint on its next frame. If the layer HIT on the
+// last frame (so e.first == nil), upgrades immediately to a rebuild request so
+// hoverLook visuals update reliably.
 func (rt *engine) lookDirtyRetainedLayer(id uint64) {
 	if len(rt.retainedLayers) == 0 || id == 0 {
 		return
 	}
+	needRebuild := false
 	cur := id
 	for range 16 {
 		if entry := rt.retainedLayers[cur]; entry != nil {
 			entry.lookDirty = true
+			if entry.hit {
+				entry.dirty = true
+				entry.dirtyFrame = rt.frame + 1
+				needRebuild = true
+			}
 		}
 		p := rt.stateLayer[cur]
 		if p == 0 || p == cur {
-			return
+			break
 		}
 		cur = p
+	}
+	if needRebuild {
+		rt.requestFrame()
 	}
 }
 
@@ -480,7 +648,8 @@ func (rt *engine) dirtyAllRetainedLayers() {
 }
 
 // keepRetainedAlive keeps every state inside a HIT retained layer marked as
-// seen in the current frame/pass so prune() does not collect them.
+// seen in the current frame/pass so prune() does not collect them and
+// checkBuilt() invariants remain satisfied.
 func (rt *engine) keepRetainedAlive(entry *retainedEntry) {
 	for _, s := range entry.states {
 		if s == nil {
@@ -497,6 +666,7 @@ func (rt *engine) keepRetainedAlive(entry *retainedEntry) {
 		if ch == nil {
 			continue
 		}
+		ch.activeFrame = rt.frame
 		if s := rt.states[ch.id]; s != nil && (s.seen != rt.frame || s.pass != rt.pass) {
 			s.seen = rt.frame
 			s.pass = rt.pass
@@ -527,25 +697,49 @@ func (rt *engine) dropRetainedLayer(id uint64) {
 	}
 }
 
-// beginCommitRetained prepares commit bookkeeping for a retained layer node.
-func (rt *engine) beginCommitRetained(e *node) (entry *retainedEntry, prev *retainedEntry) {
-	prev = rt.commitLayer
-	if len(rt.retainedLayers) == 0 {
-		return nil, prev
+func isPureTranslation(m scene.Affine) bool {
+	if !m.Set {
+		return true
 	}
-	entry = rt.retainedLayers[e.id]
-	if entry == nil || !entry.active {
+	return m.A == 1 && m.B == 0 && m.C == 0 && m.D == 1 && m.G == 0 && m.H == 0
+}
+
+// beginCommitRetained prepares commit bookkeeping for a retained layer node.
+func (rt *engine) beginCommitRetained(e *node, clip Rect) (entry *retainedEntry, prev *retainedEntry) {
+	prev = rt.commitLayer
+	entry, ok := rt.isRetainedActive(e.id)
+	if !ok {
 		return nil, prev
 	}
 	if entry.hit {
-		// Replay focus order, labels, and shift geometry if the layer moved.
+		curClip := intersect(e.visualRect(Rect{e.x, e.y, e.w, e.h}), clip)
 		dx, dy := e.x-entry.lastX, e.y-entry.lastY
+		// If the layer acquired a non-translation transform or its parent clip
+		// changed (e.g. outer scroll brought clipped items into view), schedule
+		// a fresh rebuild next frame so world transforms and clip rects stay exact.
+		if !isPureTranslation(e.world) || !isPureTranslation(entry.lastWorld) ||
+			(e.world != entry.lastWorld && (e.world.X-entry.lastWorld.X != dx || e.world.Y-entry.lastWorld.Y != dy)) {
+			entry.dirty = true
+			entry.dirtyFrame = rt.frame + 1
+			rt.requestFrame()
+		} else if curClip != entry.lastClip && (curClip.W != entry.lastClip.W || curClip.H != entry.lastClip.H || curClip.X-entry.lastClip.X != dx || curClip.Y-entry.lastClip.Y != dy) {
+			entry.dirty = true
+			entry.dirtyFrame = rt.frame + 1
+			rt.requestFrame()
+		}
 		if dx != 0 || dy != 0 {
 			rt.shiftRetainedLayer(entry, dx, dy)
+			entry.lastClip = curClip
+			entry.lastWorld = e.world
 		}
 		rt.focusOrder = append(rt.focusOrder, entry.focusOrder...)
 		rt.focusScopes = append(rt.focusScopes, entry.focusScopes...)
 		rt.labels = append(rt.labels, entry.labels...)
+		for _, g := range entry.groups {
+			if _, exists := rt.groups[g.id]; !exists {
+				rt.groups[g.id] = g.info
+			}
+		}
 		if prev != nil {
 			prev.children = append(prev.children, entry)
 			if rt.stateLayer == nil {
@@ -558,7 +752,8 @@ func (rt *engine) beginCommitRetained(e *node) (entry *retainedEntry, prev *reta
 	entry.states = entry.states[:0]
 	entry.children = entry.children[:0]
 	entry.hits = entry.hits[:0]
-	entry.hasHole = false
+	entry.texts = entry.texts[:0]
+	entry.groups = entry.groups[:0]
 	entry.hasFocus = false
 	entry.hasSelectable = false
 	entry.hasTextInput = false
@@ -568,6 +763,8 @@ func (rt *engine) beginCommitRetained(e *node) (entry *retainedEntry, prev *reta
 	entry.webStart = len(rt.webPlaces)
 	entry.glassStart = len(rt.glassPlaces)
 	entry.ox, entry.oy = e.x, e.y
+	entry.lastClip = intersect(e.visualRect(Rect{e.x, e.y, e.w, e.h}), clip)
+	entry.lastWorld = e.world
 	if prev != nil {
 		prev.children = append(prev.children, entry)
 		if rt.stateLayer == nil {
@@ -585,15 +782,26 @@ func (rt *engine) endCommitRetained(e *node, entry, prev *retainedEntry) {
 	if entry == nil || entry.hit {
 		return
 	}
-	if len(rt.webPlaces) > entry.webStart || len(rt.glassPlaces) > entry.glassStart {
+	// If any WebView or NativeGlass was found inside this layer (even clipped
+	// out), degrade to pass-through WITHOUT mutating e.cache (checkBuilt!) and
+	// WITHOUT truncating rt.hits (wp.covers index safety!).
+	if entry.hasHole || len(rt.webPlaces) > entry.webStart || len(rt.glassPlaces) > entry.glassStart {
 		entry.hasHole = true
 		entry.valid = false
-		e.cache = nil
+		entry.activeFrame = 0
+		return
 	}
 	// Capture focusOrder, focusScopes, labels delta.
 	entry.focusOrder = append(entry.focusOrder[:0], rt.focusOrder[entry.focusStart:]...)
 	entry.focusScopes = append(entry.focusScopes[:0], rt.focusScopes[entry.focusStart:]...)
 	entry.labels = append(entry.labels[:0], rt.labels[entry.labelStart:]...)
+
+	// Capture any focus group owned by this layer.
+	for _, id := range entry.focusOrder {
+		if info, ok := rt.groups[id]; ok {
+			entry.groups = append(entry.groups, groupEntry{id: id, info: info})
+		}
+	}
 
 	// Capture child hits in layer-local coordinates and collapse rt.hits to
 	// the single layer AABB entry already emitted for e (two-level hit test).
@@ -623,30 +831,15 @@ func (rt *engine) endCommitRetained(e *node, entry, prev *retainedEntry) {
 func (rt *engine) shiftRetainedLayer(entry *retainedEntry, dx, dy float32) {
 	entry.lastX += dx
 	entry.lastY += dy
+	entry.lastArea.X += dx
+	entry.lastArea.Y += dy
 	entry.ox += dx
 	entry.oy += dy
 	for _, s := range entry.states {
 		if s == nil {
 			continue
 		}
-		s.x += dx
-		s.y += dy
-		s.cx += dx
-		s.cy += dy
-		s.vx += dx
-		s.vy += dy
-		if s.world.Set {
-			s.world.X += dx
-			s.world.Y += dy
-		}
-		if s.clips {
-			s.clipRect.X += dx
-			s.clipRect.Y += dy
-		}
-		if s.selfClips {
-			s.selfClip.X += dx
-			s.selfClip.Y += dy
-		}
+		shiftStatePos(s, dx, dy)
 	}
 	for i := range entry.labels {
 		entry.labels[i].r.X += dx
@@ -657,50 +850,59 @@ func (rt *engine) shiftRetainedLayer(entry *retainedEntry, dx, dy float32) {
 			continue
 		}
 		if s := rt.states[ch.id]; s != nil {
-			s.x += dx
-			s.y += dy
-			s.cx += dx
-			s.cy += dy
-			s.vx += dx
-			s.vy += dy
-			if s.world.Set {
-				s.world.X += dx
-				s.world.Y += dy
-			}
-			if s.clips {
-				s.clipRect.X += dx
-				s.clipRect.Y += dy
-			}
-			if s.selfClips {
-				s.selfClip.X += dx
-				s.selfClip.Y += dy
-			}
+			shiftStatePos(s, dx, dy)
 		}
 		rt.shiftRetainedLayer(ch, dx, dy)
 	}
 }
 
+func shiftStatePos(s *state, dx, dy float32) {
+	s.x += dx
+	s.y += dy
+	s.cx += dx
+	s.cy += dy
+	s.vx += dx
+	s.vy += dy
+	if s.world.Set {
+		s.world.X += dx
+		s.world.Y += dy
+	}
+	if s.clips {
+		s.clipRect.X += dx
+		s.clipRect.Y += dy
+	}
+	if s.selfClips {
+		s.selfClip.X += dx
+		s.selfClip.Y += dy
+	}
+}
+
 // hitRetained performs the second-level hit test inside a retained layer's
 // local hits[] slice after the coarse layer AABB matched.
-func (rt *engine) hitRetained(entry *retainedEntry, x, y float32, chain []uint64) ([]uint64, bool) {
+func (rt *engine) hitRetained(entry *retainedEntry, x, y float32, scrolled, builtOnly bool, chain []uint64) ([]uint64, bool) {
 	lx, ly := x-entry.ox, y-entry.oy
 	for j := len(entry.hits) - 1; j >= 0; j-- {
 		lh := &entry.hits[j]
-		if !lh.st.world.Set && (lx < lh.r.X || ly < lh.r.Y || lx >= lh.r.X+lh.r.W || ly >= lh.r.Y+lh.r.H) {
+		if builtOnly && (lh.st.seen != rt.frame || lh.st.pass != rt.pass) {
+			continue
+		}
+		if !scrolled && !lh.st.world.Set && (lx < lh.r.X || ly < lh.r.Y || lx >= lh.r.X+lh.r.W || ly >= lh.r.Y+lh.r.H) {
 			continue
 		}
 		wr := Rect{lh.r.X + entry.ox, lh.r.Y + entry.oy, lh.r.W, lh.r.H}
-		if !rt.contains(lh.st, wr, x, y) {
+		if scrolled {
+			if !rt.containsScrolled(lh.st, wr, x, y, true) {
+				continue
+			}
+		} else if !rt.contains(lh.st, wr, x, y) {
 			continue
 		}
-		if len(rt.retainedLayers) > 0 {
-			if child := rt.retainedLayers[lh.st.id]; child != nil && child.active {
-				if c, ok := rt.hitRetained(child, x, y, chain); ok {
-					return c, true
-				}
-				if lh.flags&flagPassThrough != 0 {
-					continue
-				}
+		if child, ok := rt.isRetainedActive(lh.st.id); ok {
+			if c, ok := rt.hitRetained(child, x, y, scrolled, builtOnly, chain); ok {
+				return c, true
+			}
+			if lh.flags&flagPassThrough != 0 {
+				continue
 			}
 		}
 		for s := lh.st; s != nil; s = rt.states[s.parent] {
@@ -712,6 +914,30 @@ func (rt *engine) hitRetained(entry *retainedEntry, x, y float32, chain []uint64
 		return chain, true
 	}
 	return chain, false
+}
+
+// appendRetainedTexts replays retained selectable text paragraphs for HIT layers.
+func (rt *engine) appendRetainedTexts(root *node) {
+	if len(rt.retainedLayers) == 0 {
+		return
+	}
+	var walk func(entry *retainedEntry)
+	walk = func(entry *retainedEntry) {
+		if entry.hit && entry.hasSelectable {
+			rt.texts = append(rt.texts, entry.texts...)
+			return
+		}
+		for _, ch := range entry.children {
+			if ch != nil {
+				walk(ch)
+			}
+		}
+	}
+	for _, entry := range rt.retainedLayers {
+		if entry.activeFrame == rt.frame && rt.stateLayer[entry.id] == 0 {
+			walk(entry)
+		}
+	}
 }
 
 // dirtyRetainedForHover marks retained layers whose hover-dependent elements

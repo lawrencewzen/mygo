@@ -83,6 +83,8 @@ type keptLayer struct {
 	opaqueBG Color
 }
 
+func (kl keptLayer) opaqueLayer() bool { return kl.opaqueBG.A == 255 }
+
 func (keptLayer) area(e *node) Rect {
 	box := Rect{e.x, e.y, e.w, e.h}
 	grown := func(r Rect, m float32) Rect { return Rect{r.X - m, r.Y - m, r.W + 2*m, r.H + 2*m} }

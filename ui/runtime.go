@@ -497,7 +497,7 @@ type engine struct {
 	commitList     *ListState
 	// relayoutBounds, retainedLayers, stateLayer, and commitLayer back
 	// RelayoutBoundary and RetainLayer (retained.go).
-	relayoutBounds map[uint64]bool
+	relayoutBounds map[uint64]uint64
 	retainedLayers map[uint64]*retainedEntry
 	stateLayer     map[uint64]uint64
 	commitLayer    *retainedEntry
@@ -962,6 +962,7 @@ func (rt *engine) runFrame() {
 	clear(rt.texts)
 	rt.texts = rt.texts[:0]
 	rt.collectSelectable(root, false)
+	rt.appendRetainedTexts(root)
 	rt.syncTextSelection()
 	rt.stats.lap(phaseLayout)
 	rt.insp.lap(1)
@@ -1136,7 +1137,7 @@ func (rt *engine) pace(fps float32) {
 // early at most, as refreshes come a little late or early.
 func (rt *engine) paceSkips() bool {
 	hz := rt.host.refreshRate()
-	if !rt.redraw || rt.paceEvery <= 1 || hz <= 0 || rt.pacedAt.IsZero() {
+	if !rt.redraw || rt.lookDue || rt.paceEvery <= 1 || hz <= 0 || rt.pacedAt.IsZero() {
 		return false
 	}
 	due := time.Duration((float32(rt.paceEvery) - 0.5) * float32(time.Second) / hz)
@@ -2262,13 +2263,24 @@ func (rt *engine) commitElement(e *node, clip Rect, hidden bool) {
 	}
 	if rt.commitLayer != nil && rt.commitLayer.id != e.id {
 		cl := rt.commitLayer
-		cl.states = append(cl.states, s)
-		if rt.stateLayer == nil {
-			rt.stateLayer = make(map[uint64]uint64)
+		if _, isLayer := rt.isRetainedActive(e.id); !isLayer {
+			cl.states = append(cl.states, s)
+			if rt.stateLayer == nil {
+				rt.stateLayer = make(map[uint64]uint64)
+			}
+			rt.stateLayer[s.id] = cl.id
 		}
-		rt.stateLayer[s.id] = cl.id
+		if e.webView != nil {
+			cl.hasHole = true
+		}
+		if _, isGlass := e.material.(NativeGlassMaterial); isGlass {
+			cl.hasHole = true
+		}
 		if e.flags&flagSelectable != 0 {
 			cl.hasSelectable = true
+			if !invisible && !s.ignoreInput && e.kind == kindText && !e.isInline() && s.flags&flagDisabled == 0 {
+				cl.texts = append(cl.texts, s)
+			}
 		}
 		if e.flags&flagEditable != 0 || e.textClient != nil {
 			cl.hasTextInput = true
@@ -2277,7 +2289,7 @@ func (rt *engine) commitElement(e *node, clip Rect, hidden bool) {
 			cl.hasFocus = true
 		}
 	}
-	retainedEntry, prevCommitLayer := rt.beginCommitRetained(e)
+	retainedEntry, prevCommitLayer := rt.beginCommitRetained(e, clip)
 	if prevCommitLayer != rt.commitLayer || (retainedEntry != nil && retainedEntry.hit) {
 		defer rt.endCommitRetained(e, retainedEntry, prevCommitLayer)
 	}

@@ -384,6 +384,285 @@ func TestRetainedLayerHolePassThrough(t *testing.T) {
 	}
 }
 
+// P0-1: Shifting a HIT RetainedLayer (e.g. expanding a sidebar) must move both
+// its composited OpImage texture (lastArea) and its two-level hit targets.
+func TestRetainedLayerShiftMovesTextureAndHits(t *testing.T) {
+	showSidebar := false
+	builds := 0
+	clicked := 0
+	tt := coreNewTester(func(c *context) {
+		ctx := makeContext(c)
+		coreRow(c).Size(400, 120).Background(RGB(255, 255, 255)).Children(func() {
+			if showSidebar {
+				coreBox(c).Width(100).Height(120).Background(RGB(20, 200, 40))
+			}
+			RetainLayer(ctx, "pane", LayerSpec{Rev: 1, W: 200, H: 120, OpaqueBG: RGB(30, 60, 220)}, func(c *Context) {
+				builds++
+				Column(c).Fill().Background(RGB(30, 60, 220)).Padding(10).Children(func() {
+					if Button(c, "MoveBtn").Clicked() {
+						clicked++
+					}
+				})
+			})
+		})
+	}, 400, 120)
+	tt.Frame()
+	baseBuilds := builds
+	// Expand sidebar: pane shifts from x=0 to x=100 without changing Rev.
+	showSidebar = true
+	tt.Frame()
+	if builds != baseBuilds {
+		t.Fatalf("expected shifted pane to HIT without rebuild: builds %d -> %d", baseBuilds, builds)
+	}
+	// Sidebar at x=50, y=60 must stay GREEN (not covered by stale pane texture).
+	r, g, b, _ := tt.Image().At(50, 60).RGBA()
+	if g>>8 < 180 || r>>8 > 50 || b>>8 > 80 {
+		t.Fatalf("sidebar pixel covered by stale layer texture: rgba=(%d,%d,%d)", r>>8, g>>8, b>>8)
+	}
+	// Pane at x=105, y=60 must be BLUE.
+	r, g, b, _ = tt.Image().At(105, 60).RGBA()
+	if b>>8 < 200 || g>>8 > 90 {
+		t.Fatalf("shifted pane pixel missing at new X=105: rgba=(%d,%d,%d)", r>>8, g>>8, b>>8)
+	}
+	// Clicking MoveBtn at its shifted location must work.
+	if err := tt.Click("MoveBtn"); err != nil {
+		t.Fatalf("Click after shift failed: %v", err)
+	}
+	if clicked != 1 {
+		t.Fatalf("clicked=%d want 1", clicked)
+	}
+}
+
+// P0-2: OpaqueBG RetainedLayer must clip strictly to its snapped box with zero
+// +4 DIP / +1px bleed onto neighboring panes or 1px dividers.
+func TestRetainedLayerOpaqueNoBleed(t *testing.T) {
+	tt := coreNewTester(func(c *context) {
+		ctx := makeContext(c)
+		coreRow(c).Size(220, 100).Children(func() {
+			RetainLayer(ctx, "red", LayerSpec{Rev: 1, W: 100, H: 100, OpaqueBG: RGB(220, 20, 20)}, func(c *Context) {
+				Box(c).Fill().Background(RGB(220, 20, 20))
+			})
+			coreBox(c).Width(1).Height(100).Background(RGB(20, 220, 20))
+			coreBox(c).Width(100).Height(100).Background(RGB(20, 40, 220))
+		})
+	}, 220, 100)
+	tt.Frame()
+	// Exact 1px green divider at x=100 must remain GREEN.
+	r, g, b, _ := tt.Image().At(100, 50).RGBA()
+	if g>>8 < 180 || r>>8 > 60 {
+		t.Fatalf("1px divider at x=100 overwritten by OpaqueBG bleed: rgb=(%d,%d,%d)", r>>8, g>>8, b>>8)
+	}
+	// Blue neighbor starting at x=101 must remain BLUE (not overwritten by +4 DIP bleed).
+	for _, x := range []int{101, 102, 104} {
+		r, g, b, _ = tt.Image().At(x, 50).RGBA()
+		if b>>8 < 180 || r>>8 > 60 {
+			t.Fatalf("blue neighbor at x=%d overwritten by OpaqueBG bleed: rgb=(%d,%d,%d)", x, r>>8, g>>8, b>>8)
+		}
+	}
+}
+
+// P0-3: A MISS frame that is clipped offscreen must NOT leave valid=true for
+// the new Rev; scrolling back into view must repaint the new content.
+func TestRetainedLayerOffscreenMissRepaints(t *testing.T) {
+	rev := uint64(1)
+	color := RGB(220, 20, 20)
+	show := true
+	// Change rev while hidden/offscreen via opacity=0 (paintEffect skips draw).
+	tt := coreNewTester(func(c *context) {
+		ctx := makeContext(c)
+		op := float32(1)
+		if !show {
+			op = 0
+		}
+		coreColumn(c).Size(200, 200).Opacity(op).Children(func() {
+			RetainLayer(ctx, "card", LayerSpec{Rev: rev, W: 100, H: 100, OpaqueBG: color}, func(c *Context) {
+				Box(c).Fill().Background(color)
+			})
+		})
+	}, 200, 200)
+	tt.Frame()
+	// Change color and rev while opacity==0 (MISS skipped paint).
+	show = false
+	rev = 2
+	color = RGB(20, 40, 220)
+	tt.Frame()
+	// Make visible again with same rev=2: must paint BLUE, not stale RED.
+	show = true
+	tt.Frame()
+	r, _, b, _ := tt.Image().At(50, 50).RGBA()
+	if b>>8 < 180 || r>>8 > 60 {
+		t.Fatalf("stale texture shown after offscreen MISS: r=%d b=%d (want blue)", r>>8, b>>8)
+	}
+}
+
+// P0-4: Hole:false with an embedded WebView + covering badge must gracefully
+// auto-degrade to pass-through with zero checkBuilt or wp.covers panic.
+func TestRetainedLayerAutoWebViewFallback(t *testing.T) {
+	dummyWeb := &testWebView{name: "auto"}
+	tt := coreNewTester(func(c *context) {
+		ctx := makeContext(c)
+		RetainLayer(ctx, "auto-web", LayerSpec{
+			Rev:      1,
+			W:        300,
+			H:        200,
+			OpaqueBG: RGB(255, 255, 255),
+		}, func(c *Context) {
+			WebView(c, dummyWeb).Fill().Children(func() {
+				Text(c, "Badge").Absolute().Top(10).Right(10)
+			})
+		})
+	}, 300, 200)
+	tt.Frame()
+	tt.Frame()
+	holeOps := 0
+	for i := range tt.rt.scene.Ops {
+		if tt.rt.scene.Ops[i].Kind == scene.OpHole {
+			holeOps++
+		}
+	}
+	if holeOps != 1 {
+		t.Fatalf("expected 1 OpHole after auto-fallback, got %d", holeOps)
+	}
+}
+
+// P0-5: Hovering a hoverLook button inside a HIT RetainedLayer must trigger a
+// rebuild and actually update the button's rendered hover background.
+func TestRetainedLayerHoverLookInsideHit(t *testing.T) {
+	tt := newRepaintTester(func(c *context) {
+		ctx := makeContext(c)
+		RetainLayer(ctx, "hover-pane", LayerSpec{Rev: 1, W: 200, H: 100, OpaqueBG: RGB(255, 255, 255)}, func(c *Context) {
+			Column(c).Fill().Background(RGB(255, 255, 255)).Padding(10).Children(func() {
+				b := Button(c, "HoverMe")
+				if n := b.lookup(); n != nil {
+					n.styleFn = func(e *node) {
+						if e.Hovered() {
+							e.Background(RGB(220, 30, 30))
+						}
+					}
+				}
+			})
+		})
+	})
+	tt.Frame()
+	tt.Frame()
+	box, ok := tt.Find("HoverMe")
+	if !ok {
+		t.Fatal("HoverMe button not found")
+	}
+	tt.rt.event(platform.SurfaceEvent{Kind: platform.PointerMove, X: float64(box.X + 4), Y: float64(box.Y + 4)})
+	tt.frame(16 * time.Millisecond)
+	r, g, b, _ := tt.Image().At(int(box.X+2), int(box.Y+2)).RGBA()
+	if r>>8 < 180 || g>>8 > 90 || b>>8 > 90 {
+		t.Fatalf("hoverLook button did not highlight red inside HIT layer: rgb=(%d,%d,%d)", r>>8, g>>8, b>>8)
+	}
+}
+
+// P0-6: Nested RetainedLayers shifted by a sibling must not double-offset inner
+// coordinates during hit testing.
+func TestRetainedLayerNestedShiftNoDoubleOffset(t *testing.T) {
+	expand := false
+	clicked := 0
+	tt := coreNewTester(func(c *context) {
+		ctx := makeContext(c)
+		coreRow(c).Size(400, 120).Children(func() {
+			if expand {
+				coreBox(c).Width(60).Height(120).Background(RGB(20, 200, 40))
+			}
+			RetainLayer(ctx, "outer", LayerSpec{Rev: 1, W: 200, H: 120, OpaqueBG: RGB(240, 240, 240)}, func(c *Context) {
+				RetainLayer(c, "inner", LayerSpec{Rev: 1, W: 160, H: 80, OpaqueBG: RGB(255, 255, 255)}, func(c *Context) {
+					if Button(c, "NestedBtn").Clicked() {
+						clicked++
+					}
+				})
+			})
+		})
+	}, 400, 120)
+	tt.Frame()
+	tt.Frame()
+	expand = true
+	tt.Frame()
+	if err := tt.Click("NestedBtn"); err != nil {
+		t.Fatalf("nested button click after shift failed: %v", err)
+	}
+	if clicked != 1 {
+		t.Fatalf("clicked=%d want 1", clicked)
+	}
+}
+
+// P1-8: Shortcuts registered inside a HIT RetainedLayer must stay alive across
+// steady frames.
+func TestRetainedLayerShortcutPreservedOnHit(t *testing.T) {
+	fired := 0
+	tt := coreNewTester(func(c *context) {
+		ctx := makeContext(c)
+		RetainLayer(ctx, "sc-pane", LayerSpec{Rev: 1, W: 200, H: 100, OpaqueBG: RGB(255, 255, 255)}, func(c *Context) {
+			c.OnWindowShortcut(Ctrl, KeyK, func() { fired++ })
+			Text(c, "Shortcut host")
+		})
+	}, 200, 100)
+	tt.Frame()
+	tt.Frame()
+	tt.Frame()
+	tt.Key(Ctrl, KeyK)
+	if fired != 1 {
+		t.Fatalf("shortcut inside retained layer fired %d times, want 1", fired)
+	}
+}
+
+// P1-9: Unclipped flex children without explicit min sizes must not act as
+// strict relayout boundaries, and removing RelayoutBoundary takes effect next frame.
+func TestRelayoutBoundaryStrictConditions(t *testing.T) {
+	useBoundary := true
+	clipIt := false
+	var pane *node
+	tt := coreNewTester(func(c *context) {
+		coreRow(c).Size(400, 200).Children(func() {
+			pane = coreBox(c).Width(200).Height(200)
+			if useBoundary {
+				pane.RelayoutBoundary()
+			}
+			if clipIt {
+				pane.Clip()
+			}
+		})
+	}, 400, 200)
+	tt.Frame()
+	if pane.isStrictRelayoutBoundary() {
+		t.Fatal("unclipped flex child without minW/minH must not be strict relayout boundary")
+	}
+	clipIt = true
+	tt.Frame()
+	if !pane.isStrictRelayoutBoundary() {
+		t.Fatal("clipped fixed-size child with RelayoutBoundary should be strict")
+	}
+	useBoundary = false
+	tt.Frame()
+	if pane.isStrictRelayoutBoundary() {
+		t.Fatal("removing RelayoutBoundary must take effect on the next frame")
+	}
+}
+
+// P1-10: paceSkips must not delay hover-look repaints during low-fps AnimationFrameRate.
+func TestPaceSkipsAllowsLookDue(t *testing.T) {
+	tt := newRepaintTester(func(c *context) {
+		coreBox(c).Size(100, 40).Draw(func(p *Painter, r Rect) {
+			p.AnimationFrameRate(10)
+		})
+	})
+	tt.h.hz = 120
+	tt.rt.paceEvery = 12
+	tt.rt.redraw = true
+	tt.rt.pacedAt = tt.clock
+	tt.rt.lookDue = false
+	if !tt.rt.paceSkips() {
+		t.Fatal("expected paceSkips=true when not lookDue")
+	}
+	tt.rt.lookDue = true
+	if tt.rt.paceSkips() {
+		t.Fatal("expected paceSkips=false when lookDue=true")
+	}
+}
+
 // BenchmarkRetainedLayer8Pane benchmarks an 8-pane layout (each pane with
 // 40 styled message rows + header + button) comparing plain immediate-mode
 // rendering against RetainLayer with SetNoPresent (isolating CPU UI/layout/
