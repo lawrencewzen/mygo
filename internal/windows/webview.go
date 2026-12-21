@@ -304,9 +304,10 @@ func (w *window) setUp(controller uintptr) {
 	})
 
 	if w.host != nil {
-		w.placeEmbedded()
-		if l := w.host.surface.layer; l != nil {
-			l.commit()
+		if w.placeEmbedded() {
+			if l := w.host.surface.layer; l != nil {
+				l.commit()
+			}
 		}
 	} else {
 		comCall(controller, ctlPutIsVisible, 1)

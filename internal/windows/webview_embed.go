@@ -351,7 +351,8 @@ func (s *surface) PlaceWebViews(views []platform.WebViewPlacement) {
 			}
 		}
 	}
-	if !slices.Equal(shown, s.stacked) {
+	stackChanged := !slices.Equal(shown, s.stacked)
+	if stackChanged {
 		// The visuals of those shown, in the order painted.
 		comCall(s.layer.root, dcompVisualRemoveAllVisuals)
 		prev := uintptr(0)
@@ -361,71 +362,170 @@ func (s *surface) PlaceWebViews(views []platform.WebViewPlacement) {
 		}
 		s.stacked = shown
 	}
+	dcompDirty := stackChanged
 	for _, v := range s.w.webViews {
-		v.placeEmbedded()
+		if v.embedState.canSkipHiddenPlace(v.shown, v.controller != 0) {
+			if v.suspendState.shouldDeferredSuspend(false, v.webview != 0) {
+				v.trySuspendNow()
+			}
+			continue
+		}
+		if v.placeEmbedded() {
+			dcompDirty = true
+		}
 	}
-	s.layer.commit()
+	if dcompDirty {
+		s.layer.commit()
+	}
 }
 
 const dcompVisualRemoveAllVisuals = 18
 
 // placeEmbedded shows a web view where the content last showed it, or
 // hides it, once it has its controller. It stays hidden while its host
-// is.
-func (w *window) placeEmbedded() {
+// is. It returns true if any DirectComposition visual property changed
+// and requires s.layer.commit().
+func (w *window) placeEmbedded() bool {
 	s := w.host.surface
-	if s == nil {
-		return
+	if s == nil || s.layer == nil {
+		return false
 	}
-	k := float64(s.dpi()) / 96
-	px := func(v float64) float32 { return float32(math.Round(v * k)) }
-	f, c := w.placement.Frame, w.placement.Clip
-	cx, cy := px(c.X), px(c.Y)
-	fx, fy := px(f.X), px(f.Y)
-	clipVisual(w.clipVis, px(c.X+c.W)-cx, px(c.Y+c.H)-cy)
-	translate(w.clipVis, cx, cy)
+	hasCtl := w.controller != 0
+	in := webViewCommitInput{
+		Placement:  w.placement,
+		Shown:      w.shown,
+		HostHidden: w.host.hidden,
+		DPI:        s.dpi(),
+		ZOrder:     slices.Index(s.stacked, w),
+		HasCtl:     hasCtl,
+	}
+	visible := w.shown && !w.host.hidden
+	flags, g := w.embedState.diff(in)
+	if flags == 0 {
+		if visible && w.suspendState.shouldAutoResume() {
+			w.Resume()
+		} else if w.suspendState.shouldDeferredSuspend(visible, w.webview != 0) {
+			w.trySuspendNow()
+		}
+		return false
+	}
+	if flags&dirtyClipVisual != 0 {
+		clipVisual(w.clipVis, g.clipW, g.clipH)
+		translate(w.clipVis, g.clipX, g.clipY)
+	}
 	// The placement's opacity fades the page itself, over what is behind
 	// the window too, as a flyout over a parent left live: an effect group
 	// composes the clip visual's sub-tree, the page, to a surface of its
 	// own, blended by its opacity with what is behind it.
-	if o := w.placement.Opacity; o < 1 {
-		if w.effect == 0 {
-			w.effect = s.layer.effectGroup()
+	if flags&dirtyOpacity != 0 {
+		if g.opacityF32 < 1 {
+			if w.effect == 0 {
+				w.effect = s.layer.effectGroup()
+			}
+			if w.effect != 0 {
+				comCallFloat32(w.effect, dcompEffectGroupSetOpacity, g.opacityF32)
+				comCall(w.clipVis, dcompVisualSetEffect, w.effect)
+			}
+		} else if w.effect != 0 {
+			comCall(w.clipVis, dcompVisualSetEffect, 0)
 		}
-		if w.effect != 0 {
-			comCallFloat32(w.effect, dcompEffectGroupSetOpacity, float32(o))
-			comCall(w.clipVis, dcompVisualSetEffect, w.effect)
+	}
+	if flags&dirtyWebVisual != 0 {
+		w.pageAt, w.pageScale = g.pageAt, [2]float32{g.scaleX, g.scaleY}
+		// The page draws from its visual's origin.
+		place(w.webVis, g.webX, g.webY, g.scaleX, g.scaleY)
+	}
+	if flags&dirtyCorners != 0 {
+		w.roundCorners(s.layer, g.cornerW, g.cornerH, g.radiiPx)
+	}
+	if hasCtl {
+		if visible && w.suspendState.shouldAutoResume() {
+			w.Resume()
 		}
-	} else if w.effect != 0 {
-		comCall(w.clipVis, dcompVisualSetEffect, 0)
+		if flags&dirtyBounds != 0 {
+			// Its bounds, in the surface's pixels, place what WebView2 shows
+			// in windows of its own, as a select's options.
+			putBounds(w.controller, rect{g.bounds[0], g.bounds[1], g.bounds[2], g.bounds[3]})
+		}
+		if flags&dirtyVisible != 0 {
+			comCall(w.controller, ctlPutIsVisible, boolArg(visible))
+		}
 	}
-	// The page lays out at its size, which its visual shows scaled to its
-	// frame, if a transform of the content scales it.
-	width, height := px(f.X+f.W)-fx, px(f.Y+f.H)-fy
-	at, scale := [2]float32{fx, fy}, [2]float32{1, 1}
-	if sx, sy := w.placement.Scale(); sx != 1 || sy != 1 {
-		pw, ph := w.placement.Size()
-		width, height = max(px(pw), 1), max(px(ph), 1)
-		at = [2]float32{float32(f.X * k), float32(f.Y * k)}
-		scale = [2]float32{float32(f.W*k) / width, float32(f.H*k) / height}
+	w.embedState.commit(in, g)
+	if w.suspendState.shouldDeferredSuspend(visible, w.webview != 0) {
+		w.trySuspendNow()
 	}
-	w.pageAt, w.pageScale = at, scale
-	// The page draws from its visual's origin.
-	place(w.webVis, at[0]-cx, at[1]-cy, scale[0], scale[1])
-	var radii [4]float32
-	for i, r := range w.placement.Radii {
-		radii[i] = float32(r * k)
+	return flags.hasDComp()
+}
+
+func (w *window) isVisibleForSuspend() bool {
+	if w.host != nil {
+		return w.shown && !w.host.hidden
 	}
-	w.roundCorners(s.layer, width, height, radii)
-	if w.controller == 0 {
+	return w.IsVisible()
+}
+
+// Suspend asks WebView2 (ICoreWebView2_3::TrySuspend) to suspend a hidden
+// page, releasing renderer timers and GPU memory. If the web view is still
+// visible or still starting, the request is deferred until it hides.
+func (w *window) Suspend() {
+	if w.closed {
 		return
 	}
-	if w.shown {
-		// Its bounds, in the surface's pixels, place what WebView2 shows
-		// in windows of its own, as a select's options.
-		putBounds(w.controller, rect{int32(fx), int32(fy), int32(fx + width), int32(fy + height)})
+	call, gen := w.suspendState.beginSuspend(w.isVisibleForSuspend(), w.webview != 0)
+	if call {
+		w.invokeTrySuspend(gen)
 	}
-	comCall(w.controller, ctlPutIsVisible, boolArg(w.shown && !w.host.hidden))
+}
+
+func (w *window) trySuspendNow() {
+	if w.closed || w.webview == 0 {
+		return
+	}
+	call, gen := w.suspendState.beginSuspend(w.isVisibleForSuspend(), true)
+	if call {
+		w.invokeTrySuspend(gen)
+	}
+}
+
+func (w *window) invokeTrySuspend(gen uint64) {
+	wv3 := queryInterface(w.webview, &iidICoreWebView2_3)
+	if wv3 == 0 {
+		w.suspendState.finishSuspend(gen, false)
+		return
+	}
+	defer release(wv3)
+	hr := withHandler(func(errCode, ok uintptr) {
+		w.suspendState.finishSuspend(gen, !failed(errCode) && ok != 0)
+	}, func(h uintptr) uintptr {
+		return comCall(wv3, wv3TrySuspend, h)
+	})
+	if failed(hr) {
+		w.suspendState.finishSuspend(gen, false)
+	}
+}
+
+// Resume resumes a suspended WebView2 page (ICoreWebView2_3::Resume) and
+// cancels any deferred Suspend request.
+func (w *window) Resume() {
+	if w.closed {
+		return
+	}
+	if !w.suspendState.beginResume(w.webview != 0) {
+		return
+	}
+	if wv3 := queryInterface(w.webview, &iidICoreWebView2_3); wv3 != 0 {
+		comCall(wv3, wv3Resume)
+		release(wv3)
+	}
+}
+
+// IsSuspended reports whether the WebView2 page is currently suspended.
+func (w *window) IsSuspended() bool {
+	if w.closed {
+		return false
+	}
+	return w.suspendState.suspended
 }
 
 // webViewAt returns the web view that takes the pointer at x, y in the

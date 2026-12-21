@@ -105,6 +105,8 @@ type window struct {
 	// effect fades the page itself, where the placement says it does not
 	// show whole, which the clip visual's sub-tree is composed by.
 	effect         uintptr
+	embedState     webViewCommitState
+	suspendState   webViewSuspendState
 	shown, focused bool
 	hidden         bool
 	cursor         uintptr
@@ -697,9 +699,13 @@ func (w *window) sized(kind uintptr) {
 		// which fitting it draws at once. The window's own pixels under
 		// the surface take it too, which show where the window next
 		// shrinks, until DWM takes its new size (fillUnder).
-		w.surface.fillUncovered()
+		if kind != sizeMinimized {
+			w.surface.fillUncovered()
+		}
 		w.surface.fit()
-		w.surface.fillUnder()
+		if kind != sizeMinimized {
+			w.surface.fillUnder()
+		}
 	}
 	if kind != sizeMinimized {
 		w.layoutControls()

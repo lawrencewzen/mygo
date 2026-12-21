@@ -1,7 +1,10 @@
 package ui
 
 import (
+	"runtime"
 	"slices"
+	"sync"
+	"weak"
 
 	"github.com/egoist/mygo/internal/platform"
 	"github.com/egoist/mygo/internal/scene"
@@ -351,7 +354,80 @@ func rectF(r Rect) platform.RectF {
 	return platform.RectF{X: float64(r.X), Y: float64(r.Y), W: float64(r.W), H: float64(r.H)}
 }
 
+// webViewSuspender is implemented by native web view backends that support
+// suspending and resuming hidden pages (ICoreWebView2_3 on Windows).
+type webViewSuspender interface {
+	Suspend()
+	Resume()
+}
+
+// SuspendWebView asks the platform backend to suspend v's renderer while
+// hidden, releasing timers and GPU memory. It is a safe no-op on platforms
+// that do not support suspension or when c or v is nil.
+func SuspendWebView(c *Context, v NativeWebView) {
+	rt := c.runtime()
+	if rt == nil || v == nil {
+		return
+	}
+	if s, ok := rt.host.platformWebView(v).(webViewSuspender); ok {
+		s.Suspend()
+	}
+}
+
+// ResumeWebView resumes a suspended web view v. It is a safe no-op on
+// platforms that do not support suspension or when c or v is nil.
+func ResumeWebView(c *Context, v NativeWebView) {
+	rt := c.runtime()
+	if rt == nil || v == nil {
+		return
+	}
+	if s, ok := rt.host.platformWebView(v).(webViewSuspender); ok {
+		s.Resume()
+	}
+}
+
+type webViewCacheEntry struct {
+	native platform.WebView
+	placed placedWebView
+}
+
+var webViewPlaceCache sync.Map // weak.Pointer[engine] -> []webViewCacheEntry
+
+func placedWebViewsMatchCache(cache []webViewCacheEntry, cur []placedWebView, h host) bool {
+	if len(cache) != len(cur) {
+		return false
+	}
+	for i := range cur {
+		a, b := cache[i].placed, cur[i]
+		if a.v != b.v || a.frame != b.frame || a.clip != b.clip ||
+			a.size != b.size || a.radii != b.radii || a.opacity != b.opacity ||
+			!slices.Equal(a.covers, b.covers) {
+			return false
+		}
+		if cache[i].native != h.platformWebView(b.v) {
+			return false
+		}
+	}
+	return true
+}
+
+func snapshotWebViews(cur []placedWebView, h host) []webViewCacheEntry {
+	snap := make([]webViewCacheEntry, len(cur))
+	for i, v := range cur {
+		cp := v
+		if len(v.covers) > 0 {
+			cp.covers = append([]platform.RectF(nil), v.covers...)
+		} else {
+			cp.covers = nil
+		}
+		snap[i] = webViewCacheEntry{native: h.platformWebView(v.v), placed: cp}
+	}
+	return snap
+}
+
 // placeWebViews tells the host where the frame shows its web views.
+// Steady-state frames whose resolved placements and native handles match the
+// previous frame skip calling the host entirely.
 func (rt *engine) placeWebViews() {
 	if len(rt.platformViews) > 0 {
 		rt.pruneViews()
@@ -359,8 +435,26 @@ func (rt *engine) placeWebViews() {
 	if len(rt.webPlaces) == 0 && !rt.webShown {
 		return
 	}
-	rt.webShown = len(rt.webPlaces) > 0
-	rt.host.placeWebViews(rt.windowWebViews(rt.webViewPlacements()))
+	key := weak.Make(rt)
+	if len(rt.webPlaces) == 0 {
+		rt.webShown = false
+		webViewPlaceCache.Delete(key)
+		rt.host.placeWebViews(rt.windowWebViews(rt.webViewPlacements()))
+		return
+	}
+	rt.webShown = true
+	cur := rt.windowWebViews(rt.webViewPlacements())
+	if raw, ok := webViewPlaceCache.Load(key); ok {
+		if cache, ok := raw.([]webViewCacheEntry); ok && placedWebViewsMatchCache(cache, cur, rt.host) {
+			return
+		}
+	} else {
+		runtime.AddCleanup(rt, func(k weak.Pointer[engine]) {
+			webViewPlaceCache.Delete(k)
+		}, key)
+	}
+	webViewPlaceCache.Store(key, snapshotWebViews(cur, rt.host))
+	rt.host.placeWebViews(cur)
 }
 
 // webViewPress handles a press that went to the web view at x, y: the
