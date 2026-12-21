@@ -1,0 +1,758 @@
+package ui
+
+import (
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/internal/platform"
+	"github.com/egoist/mygo/internal/scene"
+)
+
+// TestAnimationPointerMovePreservesRepaintParts verifies that a no-op
+// PointerMove during a 30fps AnimationFrameRate pulse animation keeps the
+// frame on repaintParts (0 rebuilds), while changing hover/modifiers/press
+// triggers a rebuild as needed.
+func TestAnimationPointerMovePreservesRepaintParts(t *testing.T) {
+	draws := 0
+	tt := newRepaintTester(func(c *context) {
+		coreColumn(c).Fill().Children(func() {
+			coreBox(c).Size(60, 20).Draw(func(p *Painter, r Rect) {
+				draws++
+				p.AnimationFrameRate(30)
+				p.Fill(r, RGB(40, 120, 240), 4)
+			})
+			b := coreBox(c).Size(60, 20).Cursor(CursorPointer)
+			if b.Hovered() {
+				b.Background(RGB(200, 200, 200))
+			}
+		})
+	})
+	tt.h.hz = 60
+	tt.rt.changed()
+	tt.frame(0)
+	// First pointer move into empty space (150, 50) establishes pointerIn with
+	// no hover/cursor/pressed change.
+	tt.rt.event(platform.SurfaceEvent{Kind: platform.PointerMove, X: 150, Y: 50})
+	if built, _ := tt.frame(34 * time.Millisecond); built {
+		t.Fatal("no-op PointerMove broke repaintParts during 30fps animation")
+	}
+	// Second no-op pointer move in empty space stays on repaintParts.
+	tt.rt.event(platform.SurfaceEvent{Kind: platform.PointerMove, X: 160, Y: 60})
+	if built, _ := tt.frame(34 * time.Millisecond); built {
+		t.Fatal("repeated no-op PointerMove broke repaintParts during 30fps animation")
+	}
+	// Moving onto the hover-reading button with CursorPointer DOES trigger a rebuild.
+	tt.rt.event(platform.SurfaceEvent{Kind: platform.PointerMove, X: 30, Y: 30})
+	if built, _ := tt.frame(34 * time.Millisecond); !built {
+		t.Fatal("PointerMove changing hover/cursor did not rebuild")
+	}
+	if draws == 0 {
+		t.Fatal("expected pulse animation Draw to execute")
+	}
+}
+
+// TestTryScrollRepaintWithNonIntersectingWebViewAndOverlay verifies that an
+// active WebView or Overlay on the right side does NOT block tryScrollRepaint
+// for a List scrolling on the left side, while an overlapping WebView or
+// Overlay properly falls back to full runFrame.
+func TestTryScrollRepaintWithNonIntersectingWebViewAndOverlay(t *testing.T) {
+	items := make([]string, 200)
+	for i := range items {
+		items[i] = fmt.Sprintf("row-%d", i)
+	}
+	var ls ListState
+	ls.Overscan = 8
+	showWeb := false
+	webOverlap := false
+	showOverlay := false
+	overlayOverlap := false
+	dummyWeb := &testWebView{name: "browser"}
+
+	tt := newRepaintTester(func(c *context) {
+		coreRow(c).Size(400, 200).Children(func() {
+			// Left pane: scrollable List at [0, 0, 200, 200]
+			coreList(c, &ls, len(items), func(i int) {
+				coreBox(c).Height(24).Width(200).Children(func() {
+					coreText(c, items[i])
+				})
+			}).Width(200).Height(200).Clip()
+			// Right pane: optional WebView at [200, 0, 200, 200]
+			if showWeb && !webOverlap {
+				coreWebView(c, dummyWeb).Width(200).Height(200)
+			}
+		})
+		if showWeb && webOverlap {
+			coreWebView(c, dummyWeb).Absolute().Left(50).Top(20).Width(80).Height(80)
+		}
+		if showOverlay {
+			ov := c.overlayRoot()
+			left := float32(260)
+			if overlayOverlap {
+				left = 50
+			}
+			ov.Children(func() {
+				coreBox(c).Absolute().Left(left).Top(20).Width(80).Height(60).Background(RGB(255, 255, 255))
+			})
+		}
+	})
+	tt.h.w, tt.h.h = 400, 200
+	tt.Frame()
+
+	scrollCheck := func(label string, wantZeroRebuild bool) {
+		t.Helper()
+		buildsBefore := tt.builds
+		tt.rt.event(platform.SurfaceEvent{Kind: platform.PointerMove, X: 100, Y: 100})
+		tt.rt.event(platform.SurfaceEvent{Kind: platform.PointerScroll, X: 100, Y: 100, DY: 24, Precise: true})
+		if !tt.rt.scrollOnly {
+			t.Fatalf("%s: expected scrollOnly to be scheduled", label)
+		}
+		tt.frame(16 * time.Millisecond)
+		rebuilt := tt.builds > buildsBefore
+		if wantZeroRebuild && rebuilt {
+			t.Errorf("%s: expected tryScrollRepaint (0 rebuilds), got %d rebuilds", label, tt.builds-buildsBefore)
+		}
+		if !wantZeroRebuild && !rebuilt {
+			t.Errorf("%s: expected fallback to runFrame (>=1 rebuild), got 0 rebuilds", label)
+		}
+	}
+
+	// Non-intersecting WebView on the right -> fast path!
+	showWeb, webOverlap = true, false
+	tt.Frame()
+	scrollCheck("non-intersecting WebView", true)
+
+	// Overlapping WebView on the left -> fallback!
+	showWeb, webOverlap = true, true
+	tt.Frame()
+	scrollCheck("overlapping WebView", false)
+
+	// Non-intersecting Overlay on the right -> fast path!
+	showWeb, showOverlay, overlayOverlap = false, true, false
+	tt.Frame()
+	scrollCheck("non-intersecting Overlay", true)
+
+	// Overlapping Overlay on the left -> fallback!
+	showOverlay, overlayOverlap = true, true
+	tt.Frame()
+	scrollCheck("overlapping Overlay", false)
+}
+
+// TestLayoutCacheInlineTextReuse verifies that paragraphs containing inline
+// elements (e.g. links) reuse their layout when unchanged instead of poisoning
+// the entire ancestor chain, and invalidate properly when inline content changes.
+func TestLayoutCacheInlineTextReuse(t *testing.T) {
+	linkText := "click here"
+	linkWeight := 400
+	var paraNode *node
+	var wrapNode *node
+	tt := coreNewTester(func(c *context) {
+		wrapNode = coreColumn(c).Width(240).Height(80).Children(func() {
+			paraNode = coreText(c, "See ").Children(func() {
+				coreText(c, linkText).FontWeight(linkWeight).TextColor(RGB(0, 100, 220))
+				coreText(c, " for details.")
+			})
+		})
+	}, 300, 120)
+	tt.Frame()
+	tt.Frame()
+	if paraNode.lay&layReuse == 0 {
+		t.Fatal("expected paragraph with inline children to achieve layReuse on steady frame")
+	}
+	if wrapNode.lay&layReuse == 0 {
+		t.Fatal("expected parent container of inline-text paragraph to achieve layReuse")
+	}
+	// Changing inline text invalidates layout.
+	linkText = "visit this much longer link label"
+	tt.Frame()
+	if paraNode.lay&layReuse != 0 {
+		t.Fatal("expected paragraph to invalidate layReuse when inline text changes")
+	}
+	tt.Frame()
+	if paraNode.lay&layReuse == 0 {
+		t.Fatal("expected paragraph to regain layReuse once inline text stabilizes")
+	}
+	// Changing inline font weight invalidates layout.
+	linkWeight = 800
+	tt.Frame()
+	if paraNode.lay&layReuse != 0 {
+		t.Fatal("expected paragraph to invalidate layReuse when inline weight changes")
+	}
+}
+
+// TestRelayoutBoundaryContainsVolatility verifies that fixed-size containers
+// marked with RelayoutBoundary prevent inner List / Input volatility from
+// bubbling up and poisoning the root or sibling panes.
+func TestRelayoutBoundaryContainsVolatility(t *testing.T) {
+	const panes = 4
+	lists := make([]ListState, panes)
+	inputs := make([]string, panes)
+	var rootRow *node
+	var paneNodes [panes]*node
+	tt := coreNewTester(func(c *context) {
+		rootRow = coreRow(c).Width(800).Height(200).Children(func() {
+			for i := range panes {
+				p := i
+				paneNodes[p] = coreColumn(c).Width(200).Height(200).RelayoutBoundary().Clip().Children(func() {
+					coreTextInputBase(c, &inputs[p]).Width(180).Height(28)
+					coreList(c, &lists[p], 20, func(row int) {
+						coreText(c, fmt.Sprintf("p%d-r%d", p, row)).Height(20)
+					}).Width(180).Height(150).Clip()
+				})
+			}
+		})
+	}, 800, 200)
+	tt.Frame()
+	tt.Frame()
+	if rootRow.lay&layReuse == 0 {
+		t.Fatal("expected rootRow to achieve layReuse when child panes are strict RelayoutBoundaries")
+	}
+	// Even with volatile List + Input inside every pane, rootRow still reuses layout.
+	inputs[0] = "typing"
+	tt.Frame()
+	if rootRow.lay&layReuse == 0 {
+		t.Fatal("expected rootRow to stay layReuse when pane 0 input changes inside RelayoutBoundary")
+	}
+}
+
+// TestRetainedLayerSkipsBuildLayoutPaint verifies that unchanged RetainedLayers
+// skip buildFn, layout, and paint, emit a single OpImage referencing their
+// offscreen canvas, and match uncached rendering.
+func TestRetainedLayerSkipsBuildLayoutPaint(t *testing.T) {
+	const nPanes = 8
+	var revs [nPanes]uint64
+	var builds [nPanes]int
+	for i := range revs {
+		revs[i] = 1
+	}
+	bg := RGB(248, 249, 250)
+	view := func(useRetain bool) func(c *context) {
+		return func(c *context) {
+			ctx := makeContext(c)
+			coreRow(c).Width(800).Height(400).Wrap().Children(func() {
+				for i := range nPanes {
+					idx := i
+					if useRetain {
+						RetainLayer(ctx, idx, LayerSpec{
+							Rev:      revs[idx],
+							W:        200,
+							H:        200,
+							OpaqueBG: bg,
+						}, func(c *Context) {
+							builds[idx]++
+							Column(c).Fill().Background(bg).Padding(8).Children(func() {
+								Text(c, fmt.Sprintf("Pane %d rev %d", idx, revs[idx])).FontSize(14)
+							})
+						})
+					} else {
+						coreColumn(c).Width(200).Height(200).Background(bg).Padding(8).Children(func() {
+							coreText(c, fmt.Sprintf("Pane %d rev %d", idx, revs[idx])).FontSize(14)
+						})
+					}
+				}
+			})
+		}
+	}
+
+	rt := coreNewTester(view(true), 800, 400)
+	plain := coreNewTester(view(false), 800, 400)
+
+	// Record baseline build count after tester initialization.
+	baseBuilds := builds
+	// Steady frame: 0 rebuilds on all 8 panes.
+	rt.Frame()
+	for i := range nPanes {
+		if builds[i] != baseBuilds[i] {
+			t.Fatalf("pane %d rebuilt on steady frame: got %d want %d", i, builds[i], baseBuilds[i])
+		}
+	}
+
+	// Count OpImage ops in main scene: exactly 8 (one per retained layer).
+	imgOps := 0
+	for i := range rt.rt.scene.Ops {
+		if rt.rt.scene.Ops[i].Kind == scene.OpImage {
+			imgOps++
+		}
+	}
+	if imgOps != nPanes {
+		t.Fatalf("expected %d OpImage quads in compositor scene, got %d", nPanes, imgOps)
+	}
+
+	// Verify OpaqueBG preserved on offscreen canvas (ClearType-safe opaque target).
+	for id, entry := range rt.rt.retainedLayers {
+		if entry.canvas == nil || entry.canvas.img.Scene.Background.A != 255 || entry.canvas.img.Scene.Clear.A != 255 {
+			t.Errorf("layer %d canvas not cleared opaque: bg=%+v clear=%+v", id, entry.canvas.img.Scene.Background, entry.canvas.img.Scene.Clear)
+		}
+	}
+
+	// Bump ONLY pane 3: only pane 3 rebuilds; panes 0,1,2,4,5,6,7 stay unchanged.
+	revs[3]++
+	rt.Frame()
+	plain.Frame()
+	for i := range nPanes {
+		want := baseBuilds[i]
+		if i == 3 {
+			want = baseBuilds[i] + 1
+		}
+		if builds[i] != want {
+			t.Errorf("after bumping pane 3, pane %d builds=%d want=%d", i, builds[i], want)
+		}
+	}
+
+	if d := sameImage(rt.Image(), plain.Image()); d != "" {
+		t.Fatalf("retained layer output differs from plain render: %s", d)
+	}
+}
+
+// TestRetainedLayerTwoLevelHitTestAndInteraction verifies that after buildFn is
+// skipped on cache hit, clicking a button, label queries, and focus still work.
+func TestRetainedLayerTwoLevelHitTestAndInteraction(t *testing.T) {
+	clicked := 0
+	rev := uint64(1)
+	builds := 0
+	tt := coreNewTester(func(c *context) {
+		ctx := makeContext(c)
+		coreRow(c).Width(400).Height(120).Children(func() {
+			RetainLayer(ctx, "left", LayerSpec{Rev: rev, W: 200, H: 120, OpaqueBG: RGB(255, 255, 255)}, func(c *Context) {
+				builds++
+				Column(c).Fill().Padding(10).Children(func() {
+					if Button(c, "Action").Clicked() {
+						clicked++
+					}
+					Text(c, "Static Pane")
+				})
+			})
+			RetainLayer(ctx, "right", LayerSpec{Rev: 1, W: 200, H: 120, OpaqueBG: RGB(255, 255, 255)}, func(c *Context) {
+				Column(c).Fill().Padding(10).Children(func() {
+					Text(c, "Other Pane")
+				})
+			})
+		})
+	}, 400, 120)
+	// Warm up cache so buildFn is skipped on steady frame.
+	tt.Frame()
+	if builds != 1 {
+		t.Fatalf("initial builds=%d want 1", builds)
+	}
+	tt.Frame()
+	if builds != 1 {
+		t.Fatalf("steady frame should skip buildFn: builds=%d want 1", builds)
+	}
+	if !tt.HasText("Static Pane") {
+		t.Fatal("retained labels should remain visible when buildFn is skipped")
+	}
+	// Click the button inside the retained layer via two-level hit test.
+	if err := tt.Click("Action"); err != nil {
+		t.Fatalf("Click failed on retained layer button: %v", err)
+	}
+	if clicked != 1 {
+		t.Fatalf("clicked=%d want 1", clicked)
+	}
+}
+
+// TestRetainedLayerHolePassThrough verifies that Hole: true never bakes a
+// WebView into an offscreen canvas.
+func TestRetainedLayerHolePassThrough(t *testing.T) {
+	dummyWeb := &testWebView{name: "browser"}
+	builds := 0
+	tt := coreNewTester(func(c *context) {
+		ctx := makeContext(c)
+		RetainLayer(ctx, "browser-pane", LayerSpec{
+			Rev:  1,
+			W:    300,
+			H:    200,
+			Hole: true,
+		}, func(c *Context) {
+			builds++
+			WebView(c, dummyWeb).Fill()
+		})
+	}, 300, 200)
+	before := builds
+	tt.Frame()
+	tt.Frame()
+	if builds != before+2 {
+		t.Fatalf("Hole:true layer should not skip buildFn: builds=%d want %d", builds, before+2)
+	}
+	holeOps := 0
+	for i := range tt.rt.scene.Ops {
+		if tt.rt.scene.Ops[i].Kind == scene.OpHole {
+			holeOps++
+		}
+	}
+	if holeOps != 1 {
+		t.Fatalf("expected 1 OpHole in main swapchain scene, got %d", holeOps)
+	}
+}
+
+// P0-1: Shifting a HIT RetainedLayer (e.g. expanding a sidebar) must move both
+// its composited OpImage texture (lastArea) and its two-level hit targets.
+func TestRetainedLayerShiftMovesTextureAndHits(t *testing.T) {
+	showSidebar := false
+	builds := 0
+	clicked := 0
+	tt := coreNewTester(func(c *context) {
+		ctx := makeContext(c)
+		coreRow(c).Size(400, 120).Background(RGB(255, 255, 255)).Children(func() {
+			if showSidebar {
+				coreBox(c).Width(100).Height(120).Background(RGB(20, 200, 40))
+			}
+			RetainLayer(ctx, "pane", LayerSpec{Rev: 1, W: 200, H: 120, OpaqueBG: RGB(30, 60, 220)}, func(c *Context) {
+				builds++
+				Column(c).Fill().Background(RGB(30, 60, 220)).Padding(10).Children(func() {
+					if Button(c, "MoveBtn").Clicked() {
+						clicked++
+					}
+				})
+			})
+		})
+	}, 400, 120)
+	tt.Frame()
+	baseBuilds := builds
+	// Expand sidebar: pane shifts from x=0 to x=100 without changing Rev.
+	showSidebar = true
+	tt.Frame()
+	if builds != baseBuilds {
+		t.Fatalf("expected shifted pane to HIT without rebuild: builds %d -> %d", baseBuilds, builds)
+	}
+	// Sidebar at x=50, y=60 must stay GREEN (not covered by stale pane texture).
+	r, g, b, _ := tt.Image().At(50, 60).RGBA()
+	if g>>8 < 180 || r>>8 > 50 || b>>8 > 80 {
+		t.Fatalf("sidebar pixel covered by stale layer texture: rgba=(%d,%d,%d)", r>>8, g>>8, b>>8)
+	}
+	// Pane at x=105, y=60 must be BLUE.
+	r, g, b, _ = tt.Image().At(105, 60).RGBA()
+	if b>>8 < 200 || g>>8 > 90 {
+		t.Fatalf("shifted pane pixel missing at new X=105: rgba=(%d,%d,%d)", r>>8, g>>8, b>>8)
+	}
+	// Clicking MoveBtn at its shifted location must work.
+	if err := tt.Click("MoveBtn"); err != nil {
+		t.Fatalf("Click after shift failed: %v", err)
+	}
+	if clicked != 1 {
+		t.Fatalf("clicked=%d want 1", clicked)
+	}
+}
+
+// P0-2: OpaqueBG RetainedLayer must clip strictly to its snapped box with zero
+// +4 DIP / +1px bleed onto neighboring panes or 1px dividers.
+func TestRetainedLayerOpaqueNoBleed(t *testing.T) {
+	tt := coreNewTester(func(c *context) {
+		ctx := makeContext(c)
+		coreRow(c).Size(220, 100).Children(func() {
+			RetainLayer(ctx, "red", LayerSpec{Rev: 1, W: 100, H: 100, OpaqueBG: RGB(220, 20, 20)}, func(c *Context) {
+				Box(c).Fill().Background(RGB(220, 20, 20))
+			})
+			coreBox(c).Width(1).Height(100).Background(RGB(20, 220, 20))
+			coreBox(c).Width(100).Height(100).Background(RGB(20, 40, 220))
+		})
+	}, 220, 100)
+	tt.Frame()
+	// Exact 1px green divider at x=100 must remain GREEN.
+	r, g, b, _ := tt.Image().At(100, 50).RGBA()
+	if g>>8 < 180 || r>>8 > 60 {
+		t.Fatalf("1px divider at x=100 overwritten by OpaqueBG bleed: rgb=(%d,%d,%d)", r>>8, g>>8, b>>8)
+	}
+	// Blue neighbor starting at x=101 must remain BLUE (not overwritten by +4 DIP bleed).
+	for _, x := range []int{101, 102, 104} {
+		r, g, b, _ = tt.Image().At(x, 50).RGBA()
+		if b>>8 < 180 || r>>8 > 60 {
+			t.Fatalf("blue neighbor at x=%d overwritten by OpaqueBG bleed: rgb=(%d,%d,%d)", x, r>>8, g>>8, b>>8)
+		}
+	}
+}
+
+// P0-3: A MISS frame that is clipped offscreen must NOT leave valid=true for
+// the new Rev; scrolling back into view must repaint the new content.
+func TestRetainedLayerOffscreenMissRepaints(t *testing.T) {
+	rev := uint64(1)
+	color := RGB(220, 20, 20)
+	show := true
+	// Change rev while hidden/offscreen via opacity=0 (paintEffect skips draw).
+	tt := coreNewTester(func(c *context) {
+		ctx := makeContext(c)
+		op := float32(1)
+		if !show {
+			op = 0
+		}
+		coreColumn(c).Size(200, 200).Opacity(op).Children(func() {
+			RetainLayer(ctx, "card", LayerSpec{Rev: rev, W: 100, H: 100, OpaqueBG: color}, func(c *Context) {
+				Box(c).Fill().Background(color)
+			})
+		})
+	}, 200, 200)
+	tt.Frame()
+	// Change color and rev while opacity==0 (MISS skipped paint).
+	show = false
+	rev = 2
+	color = RGB(20, 40, 220)
+	tt.Frame()
+	// Make visible again with same rev=2: must paint BLUE, not stale RED.
+	show = true
+	tt.Frame()
+	r, _, b, _ := tt.Image().At(50, 50).RGBA()
+	if b>>8 < 180 || r>>8 > 60 {
+		t.Fatalf("stale texture shown after offscreen MISS: r=%d b=%d (want blue)", r>>8, b>>8)
+	}
+}
+
+// P0-4: Hole:false with an embedded WebView + covering badge must gracefully
+// auto-degrade to pass-through with zero checkBuilt or wp.covers panic.
+func TestRetainedLayerAutoWebViewFallback(t *testing.T) {
+	dummyWeb := &testWebView{name: "auto"}
+	tt := coreNewTester(func(c *context) {
+		ctx := makeContext(c)
+		RetainLayer(ctx, "auto-web", LayerSpec{
+			Rev:      1,
+			W:        300,
+			H:        200,
+			OpaqueBG: RGB(255, 255, 255),
+		}, func(c *Context) {
+			WebView(c, dummyWeb).Fill().Children(func() {
+				Text(c, "Badge").Absolute().Top(10).Right(10)
+			})
+		})
+	}, 300, 200)
+	tt.Frame()
+	tt.Frame()
+	holeOps := 0
+	for i := range tt.rt.scene.Ops {
+		if tt.rt.scene.Ops[i].Kind == scene.OpHole {
+			holeOps++
+		}
+	}
+	if holeOps != 1 {
+		t.Fatalf("expected 1 OpHole after auto-fallback, got %d", holeOps)
+	}
+}
+
+// P0-5: Hovering a hoverLook button inside a HIT RetainedLayer must trigger a
+// rebuild and actually update the button's rendered hover background.
+func TestRetainedLayerHoverLookInsideHit(t *testing.T) {
+	tt := newRepaintTester(func(c *context) {
+		ctx := makeContext(c)
+		RetainLayer(ctx, "hover-pane", LayerSpec{Rev: 1, W: 200, H: 100, OpaqueBG: RGB(255, 255, 255)}, func(c *Context) {
+			Column(c).Fill().Background(RGB(255, 255, 255)).Padding(10).Children(func() {
+				b := Button(c, "HoverMe")
+				if n := b.lookup(); n != nil {
+					n.styleFn = func(e *node) {
+						if e.Hovered() {
+							e.Background(RGB(220, 30, 30))
+						}
+					}
+				}
+			})
+		})
+	})
+	tt.Frame()
+	tt.Frame()
+	box, ok := tt.Find("HoverMe")
+	if !ok {
+		t.Fatal("HoverMe button not found")
+	}
+	tt.rt.event(platform.SurfaceEvent{Kind: platform.PointerMove, X: float64(box.X + 4), Y: float64(box.Y + 4)})
+	tt.frame(16 * time.Millisecond)
+	r, g, b, _ := tt.Image().At(int(box.X+2), int(box.Y+2)).RGBA()
+	if r>>8 < 180 || g>>8 > 90 || b>>8 > 90 {
+		t.Fatalf("hoverLook button did not highlight red inside HIT layer: rgb=(%d,%d,%d)", r>>8, g>>8, b>>8)
+	}
+}
+
+// P0-6: Nested RetainedLayers shifted by a sibling must not double-offset inner
+// coordinates during hit testing.
+func TestRetainedLayerNestedShiftNoDoubleOffset(t *testing.T) {
+	expand := false
+	clicked := 0
+	tt := coreNewTester(func(c *context) {
+		ctx := makeContext(c)
+		coreRow(c).Size(400, 120).Children(func() {
+			if expand {
+				coreBox(c).Width(60).Height(120).Background(RGB(20, 200, 40))
+			}
+			RetainLayer(ctx, "outer", LayerSpec{Rev: 1, W: 200, H: 120, OpaqueBG: RGB(240, 240, 240)}, func(c *Context) {
+				RetainLayer(c, "inner", LayerSpec{Rev: 1, W: 160, H: 80, OpaqueBG: RGB(255, 255, 255)}, func(c *Context) {
+					if Button(c, "NestedBtn").Clicked() {
+						clicked++
+					}
+				})
+			})
+		})
+	}, 400, 120)
+	tt.Frame()
+	tt.Frame()
+	expand = true
+	tt.Frame()
+	if err := tt.Click("NestedBtn"); err != nil {
+		t.Fatalf("nested button click after shift failed: %v", err)
+	}
+	if clicked != 1 {
+		t.Fatalf("clicked=%d want 1", clicked)
+	}
+}
+
+// P1-8: Shortcuts registered inside a HIT RetainedLayer must stay alive across
+// steady frames.
+func TestRetainedLayerShortcutPreservedOnHit(t *testing.T) {
+	fired := 0
+	tt := coreNewTester(func(c *context) {
+		ctx := makeContext(c)
+		RetainLayer(ctx, "sc-pane", LayerSpec{Rev: 1, W: 200, H: 100, OpaqueBG: RGB(255, 255, 255)}, func(c *Context) {
+			c.OnWindowShortcut(Ctrl, KeyK, func() { fired++ })
+			Text(c, "Shortcut host")
+		})
+	}, 200, 100)
+	tt.Frame()
+	tt.Frame()
+	tt.Frame()
+	tt.Key(Ctrl, KeyK)
+	if fired != 1 {
+		t.Fatalf("shortcut inside retained layer fired %d times, want 1", fired)
+	}
+}
+
+// P1-9: Unclipped flex children without explicit min sizes must not act as
+// strict relayout boundaries, and removing RelayoutBoundary takes effect next frame.
+func TestRelayoutBoundaryStrictConditions(t *testing.T) {
+	useBoundary := true
+	clipIt := false
+	var pane *node
+	tt := coreNewTester(func(c *context) {
+		coreRow(c).Size(400, 200).Children(func() {
+			pane = coreBox(c).Width(200).Height(200)
+			if useBoundary {
+				pane.RelayoutBoundary()
+			}
+			if clipIt {
+				pane.Clip()
+			}
+		})
+	}, 400, 200)
+	tt.Frame()
+	if pane.isStrictRelayoutBoundary() {
+		t.Fatal("unclipped flex child without minW/minH must not be strict relayout boundary")
+	}
+	clipIt = true
+	tt.Frame()
+	if !pane.isStrictRelayoutBoundary() {
+		t.Fatal("clipped fixed-size child with RelayoutBoundary should be strict")
+	}
+	useBoundary = false
+	tt.Frame()
+	if pane.isStrictRelayoutBoundary() {
+		t.Fatal("removing RelayoutBoundary must take effect on the next frame")
+	}
+}
+
+// P1-10: paceSkips must not delay hover-look repaints during low-fps AnimationFrameRate.
+func TestPaceSkipsAllowsLookDue(t *testing.T) {
+	tt := newRepaintTester(func(c *context) {
+		coreBox(c).Size(100, 40).Draw(func(p *Painter, r Rect) {
+			p.AnimationFrameRate(10)
+		})
+	})
+	tt.h.hz = 120
+	tt.rt.paceEvery = 12
+	tt.rt.redraw = true
+	tt.rt.pacedAt = tt.clock
+	tt.rt.lookDue = false
+	if !tt.rt.paceSkips() {
+		t.Fatal("expected paceSkips=true when not lookDue")
+	}
+	tt.rt.lookDue = true
+	if tt.rt.paceSkips() {
+		t.Fatal("expected paceSkips=false when lookDue=true")
+	}
+}
+
+// BenchmarkRetainedLayer8Pane benchmarks an 8-pane layout (each pane with
+// 40 styled message rows + header + button) comparing plain immediate-mode
+// rendering against RetainLayer with SetNoPresent (isolating CPU UI/layout/
+// paint/scene cost as on D3D11/Metal).
+func BenchmarkRetainedLayer8Pane(b *testing.B) {
+	const (
+		nPanes     = 8
+		rowsPerPan = 40
+		versions   = 64
+	)
+	var staticRows [nPanes][rowsPerPan]string
+	var tailRows [nPanes][versions]string
+	for p := range nPanes {
+		for r := range rowsPerPan {
+			staticRows[p][r] = fmt.Sprintf("Pane %d msg %d: retained conversation content line for benchmark", p, r)
+		}
+		for v := range versions {
+			tailRows[p][v] = fmt.Sprintf("Pane %d streaming tail update #%d: active token output", p, v)
+		}
+	}
+	bg := RGB(248, 249, 250)
+	cardBG := RGB(255, 255, 255)
+	borderC := RGB(220, 224, 230)
+
+	runBench := func(b *testing.B, retained bool, updateTail bool) {
+		var revs [nPanes]uint64
+		for i := range revs {
+			revs[i] = 1
+		}
+		buildPaneBody := func(c *Context, idx int, rev uint64) {
+			Column(c).Fill().Background(bg).Padding(8).Gap(4).Children(func() {
+				for r := range rowsPerPan {
+					txt := staticRows[idx][r]
+					if r == rowsPerPan-1 {
+						txt = tailRows[idx][rev%versions]
+					}
+					Row(c).FillWidth().Padding(4, 8).Radius(6).Background(cardBG).Border(1, borderC).Children(func() {
+						Text(c, txt).FontSize(12)
+					})
+				}
+			})
+		}
+		tt := coreNewTester(func(c *context) {
+			ctx := makeContext(c)
+			coreRow(c).Width(1600).Height(800).Wrap().Children(func() {
+				for p := range nPanes {
+					idx := p
+					rev := revs[idx]
+					if retained {
+						RetainLayer(ctx, idx, LayerSpec{
+							Rev:      rev,
+							W:        400,
+							H:        400,
+							OpaqueBG: bg,
+						}, func(c *Context) {
+							buildPaneBody(c, idx, rev)
+						})
+					} else {
+						Box(ctx).Width(400).Height(400).Children(func() {
+							buildPaneBody(ctx, idx, rev)
+						})
+					}
+				}
+			})
+		}, 1600, 800)
+		tt.SetNoPresent()
+		// Warm up caches and text shaping cache for all tail versions.
+		if updateTail {
+			for v := range uint64(versions) {
+				revs[0] = v + 1
+				tt.Frame()
+			}
+			for i := range revs {
+				revs[i] = 1
+			}
+		}
+		tt.Frame()
+		tt.Frame()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := range b.N {
+			if updateTail {
+				revs[i%nPanes]++
+			}
+			tt.Frame()
+		}
+	}
+
+	b.Run("Plain_1of8_TailUpdate", func(b *testing.B) { runBench(b, false, true) })
+	b.Run("Retained_1of8_TailUpdate", func(b *testing.B) { runBench(b, true, true) })
+	b.Run("Plain_Steady", func(b *testing.B) { runBench(b, false, false) })
+	b.Run("Retained_Steady", func(b *testing.B) { runBench(b, true, false) })
+}

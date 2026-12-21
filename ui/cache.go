@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"image"
 	"time"
 
 	"github.com/egoist/mygo/internal/scene"
@@ -51,6 +52,20 @@ func (e *node) CacheVersion(ver uint64) *node {
 	return e
 }
 
+// CacheOpaque is like Cache, but clears the offscreen layer to bg (when
+// bg.A == 255) and paints with opaque=true so subpixel (ClearType) text
+// antialiasing is preserved inside the cached texture.
+func (e *node) CacheOpaque(bg Color) *node {
+	e.cache = keptLayer{opaqueBG: bg}
+	return e
+}
+
+// CacheOpaqueVersion combines CacheOpaque with CacheVersion.
+func (e *node) CacheOpaqueVersion(ver uint64, bg Color) *node {
+	e.cache = keptLayer{ver: ver, hasVer: ver != 0, opaqueBG: bg}
+	return e
+}
+
 // layerKeeper renders an element's layer only when what it paints
 // changed (Cache): the methods are linked into apps that use it alone.
 type layerKeeper interface {
@@ -63,12 +78,18 @@ type layerKeeper interface {
 }
 
 type keptLayer struct {
-	ver    uint64
-	hasVer bool
+	ver      uint64
+	hasVer   bool
+	opaqueBG Color
 }
 
-func (keptLayer) area(e *node) Rect {
+func (kl keptLayer) opaqueLayer() bool { return kl.opaqueBG.A == 255 }
+
+func (kl keptLayer) area(e *node) Rect {
 	box := Rect{e.x, e.y, e.w, e.h}
+	if kl.opaqueBG.A == 255 {
+		return box
+	}
 	grown := func(r Rect, m float32) Rect { return Rect{r.X - m, r.Y - m, r.W + 2*m, r.H + 2*m} }
 	// As setInk: the shadows' margin, and as much again as a focus ring.
 	area := grown(box, e.shadowMargin()+4)
@@ -127,8 +148,42 @@ type layerCache struct {
 	atlasGen     uint64
 	theme        Theme
 	textParams   scene.TextParams
+	opaqueBG     Color
 	hadAnim      bool
 	painted      bool
+}
+
+// paintCanvasOpaque clears cv to opaque bg and paints fn with opaque=true so
+// subpixel (ClearType) text antialiasing is preserved on offscreen layers.
+func paintCanvasOpaque(cv *Canvas, p *Painter, scale float32, w, h int, bg Color, fn func(cp *Painter)) {
+	s := cv.img.Scene
+	sc := bg.scene()
+	s.Reset(cv.img.W, cv.img.H, sc)
+	s.Background = sc
+	if w != cv.img.W || h != cv.img.H {
+		s.Drawn = image.Pt(w, h)
+	}
+	s.Scale = scale
+	parent := p.s
+	s.MaskAtlas, s.ColorAtlas, s.Text = parent.MaskAtlas, parent.ColorAtlas, parent.Text
+	part := Rect{W: float32(w) / scale, H: float32(h) / scale}
+	var underBuf [1]opaqueBox
+	underBuf[0] = opaqueBox{r: everywhere, opaque: true}
+	cp := &Painter{
+		rt:      p.rt,
+		s:       s,
+		scale:   scale,
+		opacity: 1,
+		clip:    part,
+		theme:   p.theme,
+		opaque:  true,
+		under:   underBuf[:1],
+	}
+	if s.Drawn != (image.Point{}) {
+		cp.Clip(part, 0, func() { fn(cp) })
+	} else {
+		fn(cp)
+	}
 }
 
 func (kl keptLayer) draw(cv *Canvas, p *Painter, scale float32, w, h int, ox, oy float32, view Rect, fn func(cp *Painter)) bool {
@@ -148,6 +203,7 @@ func (kl keptLayer) draw(cv *Canvas, p *Painter, scale float32, w, h int, ox, oy
 	if c.painted && !c.hadAnim &&
 		c.w == w && c.h == h && c.scale == scale &&
 		c.atlasGen == atlasGen && c.theme == th && c.textParams == tp &&
+		c.opaqueBG == kl.opaqueBG &&
 		(verHit || repaintHit) {
 		return true
 	}
@@ -157,7 +213,11 @@ func (kl keptLayer) draw(cv *Canvas, p *Painter, scale float32, w, h int, ox, oy
 	savedFull, savedRate := p.rt.repaintFull, p.rt.repaintRate
 	p.rt.animating, p.rt.repainting, p.rt.repaintAt = false, false, time.Time{}
 	p.rt.repaintFull, p.rt.repaintRate = false, 0
-	cv.paint(p, scale, w, h, fn)
+	if kl.opaqueBG.A == 255 {
+		paintCanvasOpaque(cv, p, scale, w, h, kl.opaqueBG, fn)
+	} else {
+		cv.paint(p, scale, w, h, fn)
+	}
 	hadAnim := p.rt.animating || p.rt.repainting || !p.rt.repaintAt.IsZero() || p.rt.text.Full()
 	if savedAnim {
 		p.rt.animating = true
@@ -185,6 +245,6 @@ func (kl keptLayer) draw(cv *Canvas, p *Painter, scale float32, w, h int, ox, oy
 	}
 	c.hasVer, c.ver, c.builtFrame, c.paintedFrame = kl.hasVer, kl.ver, p.rt.frame, p.rt.paintFrames
 	c.w, c.h, c.ox, c.oy, c.view, c.scale, c.atlasGen = w, h, ox, oy, view, scale, atlasGen
-	c.theme, c.textParams, c.hadAnim, c.painted = th, tp, hadAnim, true
+	c.theme, c.textParams, c.opaqueBG, c.hadAnim, c.painted = th, tp, kl.opaqueBG, hadAnim, true
 	return false
 }

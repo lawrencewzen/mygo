@@ -69,7 +69,7 @@ func TestRepaintFrames(t *testing.T) {
 		what string
 		do   func()
 	}{
-		{"an event", func() { tt.rt.event(platform.SurfaceEvent{Kind: platform.PointerMove, X: 150, Y: 50}) }},
+		{"an event", func() { tt.rt.event(platform.SurfaceEvent{Kind: platform.PointerDown, X: 150, Y: 50}) }},
 		{"a frame asked for", func() { tt.rt.requestFrame() }},
 		{"a change of the app's state", func() { tt.rt.changed() }},
 		{"a change of the appearance", func() { tt.rt.themeChanged() }},
@@ -370,7 +370,7 @@ func TestAnimationFrameRate(t *testing.T) {
 	// An event between the frames due builds at once.
 	full = false
 	paints(120, 4)
-	tt.rt.event(platform.SurfaceEvent{Kind: platform.PointerMove, X: 150, Y: 50})
+	tt.rt.event(platform.SurfaceEvent{Kind: platform.PointerDown, X: 150, Y: 50})
 	if built, _ := tt.frame(time.Second / 120); !built {
 		t.Error("the frame after an event did not build the view")
 	}

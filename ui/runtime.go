@@ -496,6 +496,12 @@ type engine struct {
 	scrollShiftGen uint64
 	scrollShifts   map[uint64][2]float32
 	commitList     *ListState
+	// relayoutBounds, retainedLayers, stateLayer, and commitLayer back
+	// RelayoutBoundary and RetainLayer (retained.go).
+	relayoutBounds map[uint64]uint64
+	retainedLayers map[uint64]*retainedEntry
+	stateLayer     map[uint64]uint64
+	commitLayer    *retainedEntry
 	// viewMoved tells that what an element read of whether it is in view
 	// changed in this frame's commit (watchView).
 	viewMoved bool
@@ -781,7 +787,7 @@ func (rt *engine) runFrame() {
 	rt.frame++
 	rt.input = false
 	rt.focusRead, rt.activeRead, rt.withinRead, rt.keysRead = false, false, false, false
-	rt.stats.begin(rt)
+	rt.statsForFrame().begin(rt)
 	now := rt.frameTime()
 	rt.zoomChanged = false
 	w, h, scale := rt.size()
@@ -957,6 +963,7 @@ func (rt *engine) runFrame() {
 	clear(rt.texts)
 	rt.texts = rt.texts[:0]
 	rt.collectSelectable(root, false)
+	rt.appendRetainedTexts(root)
 	rt.syncTextSelection()
 	rt.stats.lap(phaseLayout)
 	rt.insp.lap(1)
@@ -1131,7 +1138,7 @@ func (rt *engine) pace(fps float32) {
 // early at most, as refreshes come a little late or early.
 func (rt *engine) paceSkips() bool {
 	hz := rt.host.refreshRate()
-	if !rt.redraw || rt.paceEvery <= 1 || hz <= 0 || rt.pacedAt.IsZero() {
+	if !rt.redraw || rt.lookDue || rt.paceEvery <= 1 || hz <= 0 || rt.pacedAt.IsZero() {
 		return false
 	}
 	due := time.Duration((float32(rt.paceEvery) - 0.5) * float32(time.Second) / hz)
@@ -1183,7 +1190,7 @@ func (rt *engine) surfaceFrame() {
 		}
 	}
 	if w, h, scale := rt.size(); rt.scrollOnly && !rt.buildAsked && !rt.inFrame && !rt.insp.open &&
-		!rt.webShown && !rt.glassShown && rt.c.overlay == nil && !rt.selection.dragging &&
+		!rt.selection.dragging &&
 		rt.drag == nil && rt.pressed == nil && len(rt.bouncing) == 0 && len(rt.snapping) == 0 && !rt.access &&
 		rt.c.root != nil && rt.painted == [3]float32{w, h, scale} && rt.text.Generation() == rt.gen &&
 		len(rt.exits) == 0 && len(rt.revealIDs) == 0 && rt.incoming == nil && !rt.closing {
@@ -1233,7 +1240,7 @@ func (rt *engine) holdFrame() bool {
 func (rt *engine) repaintFrame(w, h, scale float32) {
 	rt.inFrame = true
 	defer rt.endFrame()
-	rt.stats.begin(rt)
+	rt.statsForFrame().begin(rt)
 	start := time.Now()
 	rt.c.now = rt.frameTime()
 	rt.text.BeginFrame()
@@ -1350,6 +1357,17 @@ func (rt *engine) tryScrollRepaint(w, h, scale float32) bool {
 		}
 		e := ls.frame.e
 		if e.zOrder || e.world.Set {
+			return false
+		}
+		if len(rt.retainedLayers) > 0 && rt.stateLayer[s.id] != 0 {
+			rt.dirtyRetainedLayer(s.id)
+			return false
+		}
+		// Selective WebView / native glass / overlay check: only fall back to
+		// full runFrame when this scroll container actually overlaps or holds
+		// a WebView, native glass region, or visible overlay element.
+		scrollRect := e.visualRect(Rect{e.x, e.y, e.w, e.h})
+		if rt.scrollIntersectsNativeOrOverlay(e, scrollRect) {
 			return false
 		}
 		topMax := max(0, s.contentH-float64(s.h))
@@ -1703,6 +1721,7 @@ func (rt *engine) pruneOne(id uint64, s *state) {
 		return
 	}
 	if !rt.keptAlive(s) {
+		rt.dropRetainedLayer(id)
 		if s.textAdapter != nil {
 			s.textAdapter.release()
 		}
@@ -1966,6 +1985,10 @@ func (rt *engine) dropFrame() {
 	rt.free = nil
 	rt.hits, rt.liftHits = nil, nil
 	clear(rt.scrollShifts)
+	clear(rt.relayoutBounds)
+	clear(rt.retainedLayers)
+	clear(rt.stateLayer)
+	rt.commitLayer = nil
 	rt.journal = journal{}
 	if checkBuilt != nil {
 		checkBuilt(rt, builtDropped)
@@ -2005,6 +2028,7 @@ func (rt *engine) commit(root *node, w, h float32) {
 	}
 	clear(rt.groups)
 	rt.labels = rt.labels[:0]
+	rt.commitLayer = nil
 	// The window, which the inspector shares with the root.
 	full := Rect{0, 0, w, h}
 	rt.commitElement(root, full, false)
@@ -2239,6 +2263,38 @@ func (rt *engine) commitElement(e *node, clip Rect, hidden bool) {
 	}
 	if s.selfClips {
 		clip = intersect(clip, e.visualRect(s.selfClip))
+	}
+	if rt.commitLayer != nil && rt.commitLayer.id != e.id {
+		cl := rt.commitLayer
+		if _, isLayer := rt.isRetainedActive(e.id); !isLayer {
+			cl.states = append(cl.states, s)
+			if rt.stateLayer == nil {
+				rt.stateLayer = make(map[uint64]uint64)
+			}
+			rt.stateLayer[s.id] = cl.id
+		}
+		if e.webView != nil {
+			cl.hasHole = true
+		}
+		if _, isGlass := e.material.(NativeGlassMaterial); isGlass {
+			cl.hasHole = true
+		}
+		if e.flags&flagSelectable != 0 {
+			cl.hasSelectable = true
+			if !invisible && !s.ignoreInput && e.kind == kindText && !e.isInline() && s.flags&flagDisabled == 0 {
+				cl.texts = append(cl.texts, s)
+			}
+		}
+		if e.flags&flagEditable != 0 || e.textClient != nil {
+			cl.hasTextInput = true
+		}
+		if e.id == rt.focused {
+			cl.hasFocus = true
+		}
+	}
+	retainedEntry, prevCommitLayer := rt.beginCommitRetained(e, clip)
+	if prevCommitLayer != rt.commitLayer || (retainedEntry != nil && retainedEntry.hit) {
+		defer rt.endCommitRetained(e, retainedEntry, prevCommitLayer)
 	}
 	if rt.commitList != nil && (e.sticky || e.lift || s.view != nil) {
 		rt.commitList.hasBlocker = true

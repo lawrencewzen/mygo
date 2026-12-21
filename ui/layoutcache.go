@@ -130,7 +130,7 @@ func sameLayout(e *node, parent uint64, index int, changed bool) bool {
 	}
 	e.lay = layOwner
 	var spans string
-	if e.kind == kindText && e.spans != nil && e.first == nil {
+	if e.kind == kindText && !e.hidden && !e.isInline() && (e.spans != nil || e.first != nil) {
 		spans = e.textSpans()
 	}
 	var media [2]float32
@@ -183,8 +183,7 @@ func sameLayout(e *node, parent uint64, index int, changed bool) bool {
 	// keep nothing: the next layout finds their states not seen by this
 	// one.
 	self := e.kind == kindInput || e.attach != 0 || e.ghosts || e.list != nil
-	tree := (e.special && e.list == nil) ||
-		e.leaving != 0 || e.kind == kindText && e.first != nil
+	tree := (e.special && e.list == nil) || e.leaving != 0
 	if tree {
 		keepNoLayout(e)
 	} else {
@@ -196,6 +195,15 @@ func sameLayout(e *node, parent uint64, index int, changed bool) bool {
 		}
 	}
 	if !same || self || tree {
+		// Strict RelayoutBoundary: when this element has explicit fixed size
+		// independent of its children and was boxed by its parent last frame,
+		// child volatility (e.g. a List or Input inside) stops here so the
+		// parent and sibling panes remain reusable. Keep r.boxed=true so the
+		// parent's reuseBox still invokes layoutBox(e, ...) to lay out e.
+		if e.isStrictRelayoutBoundary() && equal && sameText && !changed && !self && !tree && r.boxed {
+			r.sized, r.measuredOK = false, false
+			return true
+		}
 		r.sized, r.boxed, r.measuredOK = false, false, false
 		return false
 	}
