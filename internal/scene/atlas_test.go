@@ -152,10 +152,19 @@ func TestAtlasFreeAndInPlaceReuse(t *testing.T) {
 	}
 	bottomBefore := a.bottom
 	genBefore := a.Generation()
+	// Verify deferred free queue: slot is NOT immediately reused in same frame.
 	a.Free(x1, y1, 20, 20)
 	a.Free(x2, y2, 20, 20)
+	if a.FreeCount() != 0 {
+		t.Fatalf("FreeCount before AdvanceFrame = %d, want 0", a.FreeCount())
+	}
+	a.AdvanceFrame()
+	if a.FreeCount() != 0 {
+		t.Fatalf("FreeCount after 1 AdvanceFrame = %d, want 0", a.FreeCount())
+	}
+	a.AdvanceFrame()
 	if a.FreeCount() != 2 {
-		t.Fatalf("FreeCount = %d, want 2", a.FreeCount())
+		t.Fatalf("FreeCount after 2 AdvanceFrame = %d, want 2", a.FreeCount())
 	}
 	rx, ry, ok := a.Alloc(20, 20)
 	if !ok {
@@ -170,8 +179,10 @@ func TestAtlasFreeAndInPlaceReuse(t *testing.T) {
 	if a.bottom != bottomBefore {
 		t.Fatalf("in-place reuse grew bottom from %d to %d", bottomBefore, a.bottom)
 	}
-	// Verify larger slot splits horizontal remainder cleanly.
+	// Verify larger slot splits horizontal remainder cleanly after 2 frames.
 	a.Free(rx, ry, 20, 20)
+	a.AdvanceFrame()
+	a.AdvanceFrame()
 	sx, sy, ok := a.Alloc(8, 20)
 	if !ok || ((sx != x1 || sy != y1) && (sx != x2 || sy != y2)) {
 		t.Fatalf("expected split reuse at (%d,%d) or (%d,%d), got (%d,%d) ok=%v", x1, y1, x2, y2, sx, sy, ok)

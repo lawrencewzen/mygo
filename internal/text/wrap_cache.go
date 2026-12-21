@@ -53,6 +53,11 @@ type shapedPara struct {
 	fonts []*Font
 	// bytes is the approximate retained memory size.
 	bytes int
+	// failed marks paragraphs where native shaping cannot be re-wrapped in
+	// pure Go, still storing runes/spans to guard against hash collisions.
+	failed bool
+	// padPrefix holds cumulative internal span-transition padding when padded.
+	padPrefix []float64
 }
 
 type shapedParaCache struct {
@@ -183,7 +188,7 @@ func isCJKRune(r rune) bool {
 
 // isSimpleWrapRune reports whether r can safely participate in pure-Go line
 // wrapping from a single unwrapped shaping pass (no RTL/BiDi, no Indic/SE-Asian
-// complex shaping, no combining marks, no format/control characters).
+// complex shaping, no combining/spacing marks, no format/control characters).
 func isSimpleWrapRune(r rune) bool {
 	switch {
 	case r < 0x20 || r == 0x7F || r == 0x85 || r == 0x2028 || r == 0x2029:
@@ -210,7 +215,7 @@ func isSimpleWrapRune(r rune) bool {
 	if r >= 0x0300 && r <= 0x036F { // combining diacriticals
 		return false
 	}
-	if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
+	if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || unicode.Is(unicode.Mc, r) || unicode.Is(unicode.Cf, r) {
 		return false
 	}
 	return true
@@ -264,14 +269,23 @@ func (s *System) wrapFromShaped(runes []rune, style Style, spans []Span, width, 
 	c := s.shapedParas
 	key := c.makeKey(runes, style, spans)
 	sp, ok := c.lru.get(key)
-	if !ok || (sp != nil && (!slices.Equal(sp.runes, runes) || !slices.Equal(sp.spans, spans))) {
+	if !ok || !slices.Equal(sp.runes, runes) || !slices.Equal(sp.spans, spans) {
 		c.misses++
 		sp = c.build(e, runes, style, spans)
+		if sp == nil {
+			// Negative cache keeps runes/spans so hash collisions never alias.
+			sp = &shapedPara{
+				runes:  slices.Clone(runes),
+				spans:  slices.Clone(spans),
+				failed: true,
+				bytes:  int(unsafe.Sizeof(shapedPara{})) + len(runes)*4 + len(spans)*int(unsafe.Sizeof(Span{})),
+			}
+		}
 		c.put(key, sp)
 	} else {
 		c.hits++
 	}
-	if sp == nil {
+	if sp == nil || sp.failed {
 		return nil
 	}
 	return c.wrap(e, sp, width, indent, wholeWords)
@@ -299,6 +313,7 @@ func (c *shapedParaCache) build(e engine, runes []rune, style Style, spans []Spa
 	var fonts []*Font
 	prevCluster := -1
 	pen := float64(0)
+	prevEnd := float32(0)
 	for _, run := range lines[0].runs {
 		for _, g := range run.glyphs {
 			if g.RTL || g.Y != 0 || g.Font == nil || g.Object {
@@ -307,12 +322,19 @@ func (c *shapedParaCache) build(e engine, runes []rune, style Style, spans []Spa
 			if g.Cluster < 0 || g.Cluster >= len(runes) || g.Cluster < prevCluster {
 				return nil
 			}
+			// Bail out to native shaping if a glyph has a genuine GPOS/optical
+			// X offset (comparing locally against prevEnd avoids float32 drift
+			// on long lines).
+			if len(glyphs) > 0 && math.Abs(float64(g.X-prevEnd)) > 1e-2 {
+				return nil
+			}
+			prevEnd = g.X + g.Advance
 			prevCluster = g.Cluster
 			idx := len(glyphs)
 			glyphs = append(glyphs, g)
 			pens[idx] = pen
 			pen += float64(g.Advance)
-			isSpace[idx] = runes[g.Cluster] == ' '
+			isSpace[idx] = hangs(runes[g.Cluster])
 			if spanIdx != nil {
 				spanIdx[idx] = spanIndex(spans, g.Cluster)
 			}
@@ -322,6 +344,18 @@ func (c *shapedParaCache) build(e engine, runes []rune, style Style, spans []Spa
 		}
 	}
 	pens[len(glyphs)] = pen
+
+	// Precompute cumulative internal span-transition padding in O(N) when padded.
+	var padPrefix []float64
+	if spanIdx != nil && padded(spans) {
+		padPrefix = make([]float64, len(glyphs))
+		for i := 1; i < len(glyphs); i++ {
+			padPrefix[i] = padPrefix[i-1]
+			if spanIdx[i] != spanIdx[i-1] {
+				padPrefix[i] += float64(padEnd(spans, spanIdx[i-1]) + padBegin(spans, spanIdx[i]))
+			}
+		}
+	}
 
 	// Compute UAX#14 break opportunities once for the entire paragraph.
 	c.breaks = lineBreaks(&c.seg, c.breaks, runes)
@@ -341,7 +375,8 @@ func (c *shapedParaCache) build(e engine, runes []rune, style Style, spans []Spa
 		len(breakBefore) +
 		len(isSpace) +
 		len(spanIdx)*int(unsafe.Sizeof(int(0))) +
-		len(fonts)*int(unsafe.Sizeof((*Font)(nil)))
+		len(fonts)*int(unsafe.Sizeof((*Font)(nil))) +
+		len(padPrefix)*8
 	return &shapedPara{
 		runes:       slices.Clone(runes),
 		spans:       slices.Clone(spans),
@@ -352,13 +387,23 @@ func (c *shapedParaCache) build(e engine, runes []rune, style Style, spans []Spa
 		spanIdx:     spanIdx,
 		fonts:       fonts,
 		bytes:       bytes,
+		padPrefix:   padPrefix,
 	}
+}
+
+// rangePadO1 returns the total horizontal padding (including line start/end
+// padding) for glyph range [a, b) in O(1) using precomputed prefix sums.
+func (sp *shapedPara) rangePadO1(a, b int) float64 {
+	if a >= b || len(sp.padPrefix) == 0 {
+		return 0
+	}
+	return float64(padBegin(sp.spans, sp.spanIdx[a])+padEnd(sp.spans, sp.spanIdx[b-1])) + (sp.padPrefix[b-1] - sp.padPrefix[a])
 }
 
 func (c *shapedParaCache) wrap(e engine, sp *shapedPara, width, indent float32, wholeWords bool) []shapedLine {
 	n := len(sp.glyphs)
 	nRunes := len(sp.runes)
-	pads := len(sp.spanIdx) > 0 && padded(sp.spans)
+	pads := len(sp.padPrefix) > 0
 	limit0 := float64(width) + 1e-3
 	if indent > 0 {
 		limit0 = float64(max(width-indent, 1)) + 1e-3
@@ -367,7 +412,7 @@ func (c *shapedParaCache) wrap(e engine, sp *shapedPara, width, indent float32, 
 	// Fast path: whole paragraph fits on a single line.
 	totalPad := float64(0)
 	if pads {
-		totalPad = float64(rangePad(sp.spans, sp.spanIdx, 0, n))
+		totalPad = sp.rangePadO1(0, n)
 	}
 	if sp.pens[n]+totalPad <= limit0 {
 		return []shapedLine{emitShapedLine(sp, 0, n, 0, nRunes, 0)}
@@ -384,8 +429,6 @@ func (c *shapedParaCache) wrap(e engine, sp *shapedPara, width, indent float32, 
 		// Scan forward tracking the last valid break opportunity whose visible
 		// (space-trimmed) width fits within limit.
 		end := start
-		linePad := float64(0)
-		prevSpan := -1
 		for i := start; i < n; i++ {
 			if i > start && sp.breakBefore[i] {
 				trim := i
@@ -394,22 +437,12 @@ func (c *shapedParaCache) wrap(e engine, sp *shapedPara, width, indent float32, 
 				}
 				visPad := float64(0)
 				if pads {
-					visPad = float64(rangePad(sp.spans, sp.spanIdx, start, trim))
+					visPad = sp.rangePadO1(start, trim)
 				}
 				if sp.pens[trim]-pen0+visPad <= limit {
 					bestEnd = i
 				} else {
 					break
-				}
-			}
-			if pads {
-				sk := sp.spanIdx[i]
-				if sk != prevSpan {
-					if prevSpan >= 0 {
-						linePad += float64(padEnd(sp.spans, prevSpan))
-					}
-					linePad += float64(padBegin(sp.spans, sk))
-					prevSpan = sk
 				}
 			}
 			end = i + 1
@@ -422,7 +455,7 @@ func (c *shapedParaCache) wrap(e engine, sp *shapedPara, width, indent float32, 
 			}
 			visPad := float64(0)
 			if pads {
-				visPad = float64(rangePad(sp.spans, sp.spanIdx, start, trim))
+				visPad = sp.rangePadO1(start, trim)
 			}
 			if sp.pens[trim]-pen0+visPad <= limit {
 				bestEnd = n
@@ -443,10 +476,6 @@ func (c *shapedParaCache) wrap(e engine, sp *shapedPara, width, indent float32, 
 			} else {
 				// Emergency cluster break when a single unbreakable word exceeds limit.
 				next = start + 1
-				emPad := float64(0)
-				if pads {
-					emPad = float64(padBegin(sp.spans, sp.spanIdx[start]))
-				}
 				prevCl := sp.glyphs[start].Cluster
 				for i := start + 1; i < n; i++ {
 					cl := sp.glyphs[i].Cluster
@@ -455,9 +484,9 @@ func (c *shapedParaCache) wrap(e engine, sp *shapedPara, width, indent float32, 
 						continue
 					}
 					prevCl = cl
-					p := emPad
+					p := float64(0)
 					if pads {
-						p = float64(rangePad(sp.spans, sp.spanIdx, start, i+1))
+						p = sp.rangePadO1(start, i+1)
 					}
 					if sp.pens[i+1]-pen0+p > limit {
 						break
@@ -466,7 +495,6 @@ func (c *shapedParaCache) wrap(e engine, sp *shapedPara, width, indent float32, 
 				}
 			}
 		}
-		_ = linePad
 		lStart := 0
 		if start > 0 {
 			lStart = sp.glyphs[start].Cluster
@@ -479,29 +507,6 @@ func (c *shapedParaCache) wrap(e engine, sp *shapedPara, width, indent float32, 
 		start = next
 	}
 	return lines
-}
-
-// rangePad sums the horizontal padding of span transitions inside glyph range [a, b).
-func rangePad(spans []Span, spanIdx []int, a, b int) float32 {
-	if a >= b || len(spanIdx) == 0 {
-		return 0
-	}
-	var pad float32
-	prev := -1
-	for i := a; i < b; i++ {
-		k := spanIdx[i]
-		if k != prev {
-			if prev >= 0 {
-				pad += padEnd(spans, prev)
-			}
-			pad += padBegin(spans, k)
-			prev = k
-		}
-	}
-	if prev >= 0 {
-		pad += padEnd(spans, prev)
-	}
-	return pad
 }
 
 func emitShapedLine(sp *shapedPara, start, end, lStart, lEnd int, pen0 float64) shapedLine {

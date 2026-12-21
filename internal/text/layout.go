@@ -939,8 +939,25 @@ func (s *System) evictOldFonts(ev fontEvictor) {
 		_, ok := dead[ft]
 		return ok
 	})
-	for k := range s.glyphs {
+	var maxEvictedUsed uint64
+	freedAny := false
+	freeEntry := func(e *atlasEntry) {
+		if !e.OK || s.frame < minGlyphEvictAge || e.used > s.frame-minGlyphEvictAge {
+			return
+		}
+		a := s.MaskAtlas
+		if e.inColor() {
+			a = s.ColorAtlas
+		}
+		a.Free(int(e.X), int(e.Y), int(e.W), int(e.H))
+		freedAny = true
+		if e.used > maxEvictedUsed {
+			maxEvictedUsed = e.used
+		}
+	}
+	for k, e := range s.glyphs {
 		if _, ok := dead[k.font]; ok {
+			freeEntry(e)
 			delete(s.glyphs, k)
 		}
 	}
@@ -949,14 +966,39 @@ func (s *System) evictOldFonts(ev fontEvictor) {
 			delete(s.places, k)
 		}
 	}
-	for k := range s.runs {
+	for k, e := range s.runs {
 		if _, ok := dead[k.font]; ok {
+			freeEntry(e)
 			delete(s.runs, k)
 		}
+	}
+	if freedAny {
+		s.bumpEvictFrame(maxEvictedUsed)
+	}
+	// Remove cached layouts referencing any evicted *Font so they don't pin
+	// dead fonts alive or keep stale font pointers.
+	for c := s.oldest; c != nil; {
+		next := c.next
+		if layoutUsesAnyFont(&c.layout, dead) {
+			s.removeLayout(c)
+		}
+		c = next
 	}
 	if s.shapedParas != nil {
 		s.shapedParas.dropFonts(dead)
 	}
+}
+
+func layoutUsesAnyFont(l *Layout, dead map[*Font]struct{}) bool {
+	for i := range l.Lines {
+		gs := l.Lines[i].Glyphs
+		for j := range gs {
+			if _, ok := dead[gs[j].Font]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Forget lets go of what the System can make again: layouts, fonts, glyphs,
@@ -983,6 +1025,8 @@ func (s *System) EndFrame() {
 	}
 	s.frame++
 	s.frameAtomic.Store(s.frame)
+	s.MaskAtlas.AdvanceFrame()
+	s.ColorAtlas.AdvanceFrame()
 	if k, ok := s.eng.(shapingKeeper); ok {
 		k.endFrame()
 	}
@@ -1033,30 +1077,19 @@ func (s *System) Layout(p Params) *Layout { return s.LayoutFrom(nil, p) }
 // lays out alike, its lines aligned anew, rather than shaped again; at the
 // left of their box, it shares them. So does the text's layout without a
 // width, once made.
-// quantizeWidth rounds wrapping widths >= 1 DIP up to 0.5 DIP increments so
-// splitter drags and sub-pixel rounding jitter share layout cache entries
-// without forcing text measured at its exact width to wrap prematurely.
-// Exact widths are preserved for Justify, Balance, NoWrap, MaxLines, and
-// non-Start alignments.
-func quantizeWidth(p Params) float32 {
-	if p.Width < 1 || p.NoWrap || p.Justify || p.Balance || p.MaxLines > 0 || p.Align != Start {
-		return p.Width
-	}
-	return float32(math.Ceil(float64(p.Width)*2)) / 2
-}
-
 func (s *System) LayoutFrom(l *Layout, p Params) *Layout {
-	p.Width = quantizeWidth(p)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.takeAppFonts()
 	if p.Transient {
 		if c, ok := s.transientLayouts[p]; ok {
 			s.useTransientLayout(c)
+			s.touchLayoutFonts(&c.layout)
 			return &c.layout
 		}
 	} else if c, ok := s.layouts[p]; ok {
 		s.useLayout(c)
+		s.touchLayoutFonts(&c.layout)
 		return &c.layout
 	}
 	if l == nil || !alike(l, p) {
@@ -1367,11 +1400,33 @@ func (s *System) Metrics(style Style) (ascent, descent, lineHeight float32) {
 func (s *System) font(style Style) *Font {
 	key := Style{Family: style.Family, Size: style.FontSize(), Weight: style.weight(), Italic: style.Italic}
 	if f, ok := s.fonts.get(key); ok {
+		if f != nil {
+			f.used = s.frame
+		}
 		return f
 	}
 	f := s.engine().font(key)
+	if f != nil {
+		f.used = s.frame
+	}
 	s.fonts.put(key, f)
 	return f
+}
+
+func (s *System) touchLayoutFonts(l *Layout) {
+	if len(l.Lines) == 0 || len(l.Lines[0].Glyphs) == 0 {
+		return
+	}
+	var last *Font
+	for i := range l.Lines {
+		gs := l.Lines[i].Glyphs
+		for j := range gs {
+			if f := gs[j].Font; f != nil && f != last {
+				f.used = s.frame
+				last = f
+			}
+		}
+	}
 }
 
 // lineMetrics are the vertical metrics of a style's lines.
@@ -1779,9 +1834,6 @@ func line(p Params, text []rune, sl shapedLine, offset int, rtl bool, m lineMetr
 					next = starts[i+1]
 				}
 				g.Runes = max(next-g.Cluster, 1)
-				if g.Font != nil && !g.Font.cjk && g.Cluster >= 0 && g.Cluster < len(text) && isCJKRune(text[g.Cluster]) {
-					g.Font.cjk = true
-				}
 				if sp := spanAt(spans, g.Cluster); sp != nil {
 					// A span shifted off the baseline takes its glyphs and
 					// the room they need with it.

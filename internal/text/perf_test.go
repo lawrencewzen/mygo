@@ -6,26 +6,21 @@ import (
 	"testing"
 )
 
-func TestQuantizeWidth(t *testing.T) {
-	cases := []struct {
-		p    Params
-		want float32
-	}{
-		{Params{Width: 100.1}, 100.5},
-		{Params{Width: 100.5}, 100.5},
-		{Params{Width: 100.0}, 100.0},
-		{Params{Width: 0.7}, 0.7},
-		{Params{Width: 0}, 0},
-		{Params{Width: 100.1, Justify: true}, 100.1},
-		{Params{Width: 100.1, Balance: true}, 100.1},
-		{Params{Width: 100.1, NoWrap: true}, 100.1},
-		{Params{Width: 100.1, MaxLines: 1}, 100.1},
-		{Params{Width: 100.1, Align: Center}, 100.1},
+func TestExactWidthPreserved(t *testing.T) {
+	s := newSystem()
+	p := Params{Text: "hello world", Width: 300.25, Style: Style{Size: 13}}
+	l := s.Layout(p)
+	if l.Params.Width != 300.25 {
+		t.Fatalf("Layout altered Width: got %v, want 300.25", l.Params.Width)
 	}
-	for _, tc := range cases {
-		if got := quantizeWidth(tc.p); got != tc.want {
-			t.Errorf("quantizeWidth(%+v) = %v, want %v", tc.p, got, tc.want)
-		}
+	if isSimpleWrapRune('\u2060') {
+		t.Error("expected Cf rune U+2060 to be rejected by isSimpleWrapRune")
+	}
+	if isSimpleWrapRune('\u0903') {
+		t.Error("expected Mc/Indic rune U+0903 to be rejected by isSimpleWrapRune")
+	}
+	if !hangs('\u3000') {
+		t.Error("expected fullwidth space U+3000 to be treated as hanging whitespace")
 	}
 }
 
@@ -100,8 +95,14 @@ func TestAtlasInPlaceEvictionNoGenBump(t *testing.T) {
 	if s.EvictFrame() == 0 {
 		t.Fatal("expected EvictFrame > 0 after in-place eviction")
 	}
+	// Deferred free queue must promote slots only after 2 EndFrame calls.
+	if s.MaskAtlas.FreeCount() != 0 {
+		t.Fatalf("expected 0 immediately reusable slots, got %d", s.MaskAtlas.FreeCount())
+	}
+	s.EndFrame()
+	s.EndFrame()
 	if s.MaskAtlas.FreeCount() == 0 {
-		t.Fatal("expected freed slots in MaskAtlas")
+		t.Fatal("expected freed slots promoted into MaskAtlas after 2 frames")
 	}
 }
 

@@ -120,6 +120,7 @@ func (rt *engine) paint(root *node, w, h, scale float32) {
 	rt.under, rt.holes = p.under[:0], p.holes[:0] // kept for the next frame's
 	rt.partsBase = sceneData(s)
 	rt.atlases = atlasGenerations(s)
+	rt.paintedTextFrame = rt.text.Frame()
 	// Layers of paths drawn on the CPU (pathSpill) outside the parts are
 	// reused as the parts are painted again, as masks of the transient
 	// room are.
@@ -262,7 +263,8 @@ func (e *node) inlineChildrenContained(vis Rect, world scene.Affine) bool {
 			return false
 		}
 		if !ch.hidden && ch.flags&flagInvisible == 0 && len(ch.frags) > 0 {
-			if ch.x < vis.X-1 || ch.y < vis.Y-1 || ch.x+ch.w > vis.X+vis.W+1 || ch.y+ch.h > vis.Y+vis.H+1 {
+			cvis := ch.visualRect(Rect{ch.x, ch.y, ch.w, ch.h})
+			if cvis.X < vis.X-1 || cvis.Y < vis.Y-1 || cvis.X+cvis.W > vis.X+vis.W+1 || cvis.Y+cvis.H > vis.Y+vis.H+1 {
 				return false
 			}
 		}
@@ -1110,7 +1112,6 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 			cg.scale = s
 			cg.x = x
 			cg.dx = gs.dx
-			cg.dy = gs.dy
 			cg.color = color
 			cg.opacity = p.opacity
 			cg.opaque = opaque
@@ -1159,6 +1160,7 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 					}
 					if cl.end > cl.start && (!clips || (cl.maxX >= clipLeft && cl.minX <= clipRight)) {
 						deltaY := sys.Baseline((y+cl.baseline)*s+gs.dy) - cl.baseY
+						needShifts := cl.shiftEnd > cl.shiftStart && (y != chunk.builtY || gs.dy != chunk.builtDY)
 						fullH := !clips || (cl.minX >= clipLeft && cl.maxX <= clipRight)
 						if fullH {
 							dst := p.s.Glyphs
@@ -1176,30 +1178,29 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 									dst[k].Y += deltaY
 								}
 							}
-							if cl.shiftEnd > cl.shiftStart && (deltaY != 0 || gs.dy != cg.dy) {
+							if needShifts {
 								for _, sh := range chunk.shifts[cl.shiftStart:cl.shiftEnd] {
-									newGB := sys.Baseline((y+cl.baseline+sh.dy)*s + gs.dy)
+									newGB := sys.Baseline((y+sh.gY)*s + gs.dy)
 									dst[n+sh.idx].Y += (newGB - sh.baseY) - deltaY
 								}
 							}
 							p.s.Glyphs = dst
 						} else {
 							src := chunk.glyphs[cl.start:cl.end]
-							hasShifts := cl.shiftEnd > cl.shiftStart && (deltaY != 0 || gs.dy != cg.dy)
 							shPos := cl.shiftStart
 							for idx := range src {
 								g := src[idx]
 								if g.X > clipRight || g.X+g.W < clipLeft {
-									if hasShifts && shPos < cl.shiftEnd && chunk.shifts[shPos].idx == idx {
+									if needShifts && shPos < cl.shiftEnd && chunk.shifts[shPos].idx == idx {
 										shPos++
 									}
 									continue
 								}
 								g.Y += deltaY
-								if hasShifts && shPos < cl.shiftEnd && chunk.shifts[shPos].idx == idx {
+								if needShifts && shPos < cl.shiftEnd && chunk.shifts[shPos].idx == idx {
 									sh := chunk.shifts[shPos]
 									shPos++
-									newGB := sys.Baseline((y+cl.baseline+sh.dy)*s + gs.dy)
+									newGB := sys.Baseline((y+sh.gY)*s + gs.dy)
 									g.Y += (newGB - sh.baseY) - deltaY
 								}
 								p.s.Glyphs = append(p.s.Glyphs, g)
@@ -1267,11 +1268,13 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 			imgs = sys.Glyphs(reqs, imgs[:0])
 			lineStart, wideStart := len(p.s.Glyphs), len(p.s.Wide)
 			lineShifts = lineShifts[:0]
+			okCount := 0
 			for k := range vis {
 				gi := imgs[k]
 				if !gi.OK {
 					continue
 				}
+				okCount++
 				info := vis[k]
 				g := line.Glyphs[info.idx]
 				pen := info.pen
@@ -1288,7 +1291,7 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 				if buildChunk != nil && g.Y != line.Baseline && run == nil {
 					lineShifts = append(lineShifts, cachedGlyphShift{
 						idx:   len(p.s.Glyphs) - lineStart,
-						dy:    g.Y - line.Baseline,
+						gY:    g.Y,
 						baseY: gb,
 					})
 				}
@@ -1302,7 +1305,7 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 					if buildChunk != nil && g.Y != line.Baseline {
 						lineShifts = append(lineShifts, cachedGlyphShift{
 							idx:   len(p.s.Glyphs) + len(run.glyphs) - lineStart,
-							dy:    g.Y - line.Baseline,
+							gY:    g.Y,
 							baseY: gb,
 						})
 					}
@@ -1334,12 +1337,12 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 				buildChunk.glyphs = append(buildChunk.glyphs, emitted...)
 				shStart := len(buildChunk.shifts)
 				// When run coalescing merges glyphs into fewer scene.Glyphs,
-				// only keep shift indices within emitted bounds.
+				// only keep shift indices when emitted glyphs stayed 1:1 with
+				// the non-empty (gi.OK) glyphs.
 				if run == nil {
 					buildChunk.shifts = append(buildChunk.shifts, lineShifts...)
 				} else if len(lineShifts) > 0 && len(emitted) > 0 {
-					// Record shifts strictly for glyphs whose run stayed 1:1.
-					if len(emitted) == len(vis) {
+					if len(emitted) == okCount {
 						buildChunk.shifts = append(buildChunk.shifts, lineShifts...)
 					} else {
 						// Joined glyphs broke 1:1 index mapping; disable cache for this chunk.
@@ -1389,6 +1392,8 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 		if buildChunk != nil && !sys.Full() {
 			buildChunk.built = true
 			buildChunk.builtFrame = curFrame
+			buildChunk.builtY = y
+			buildChunk.builtDY = gs.dy
 		}
 	}
 	p.rt.glyphReqs, p.rt.glyphImgs, p.rt.glyphVis = reqs[:0], imgs[:0], vis[:0]

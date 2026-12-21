@@ -434,7 +434,6 @@ type coreText struct {
 	// wrapFonts holds what wrapping keeps for fonts (wrapKept).
 	wrapFonts map[uintptr]*wrapFont
 	frame     uint64
-	fontSeq   uint64
 	// seg and breaks find where lines may break (lineBreaks).
 	seg    segmenter.Segmenter
 	breaks []bool
@@ -953,15 +952,14 @@ func (e *coreText) font(style Style) *Font {
 
 // fontOf returns the Font of a CTFont.
 func (e *coreText) fontOf(font uintptr) *Font {
-	e.fontSeq++
 	if f, ok := e.native[font]; ok {
-		f.used = e.fontSeq
+		f.used = e.frame
 		return f
 	}
 	h := ct.hash(font)
 	for _, f := range e.fonts[h] {
 		if f.native == font || ct.equal(f.native, font) {
-			f.used = e.fontSeq
+			f.used = e.frame
 			return f
 		}
 	}
@@ -977,7 +975,7 @@ func (e *coreText) fontOf(font uintptr) *Font {
 		// Smoothing thickens glyphs, whatever the user's setting.
 		thickens: !color,
 		color:    color,
-		used:     e.fontSeq,
+		used:     e.frame,
 	}
 	e.own(f)
 	e.fonts[h] = append(e.fonts[h], f)
@@ -1319,11 +1317,11 @@ func penAdvances(runs []shapedRun) {
 }
 
 // positions follows Core Graphics' subpixel quantization, capped at 2
-// positions per pixel (1 for CJK or >= 34px) to reduce atlas bloat while
+// positions per pixel (1 from 34 pixels an em) to reduce atlas bloat while
 // preserving TestPlacement's 2-position contract at 26px.
 func (e *coreText) positions(f *Font, scale float32, _ bool) (int, bool) {
 	px := float64(f.Size * scale)
-	if px <= 0 || px >= 34 || f.cjk {
+	if px <= 0 || px >= 34 {
 		return 1, false
 	}
 	return min(2, max(1, int(math.Ceil(100/(3*px)-1e-9)))), false
@@ -1884,6 +1882,20 @@ func (e *coreText) evictFonts(keep int) []*Font {
 		if _, ok := dead[k.font]; ok {
 			delete(e.bands, k)
 		}
+	}
+	for k, n := range e.numbers {
+		if n.usesAnyFont(dead) {
+			delete(e.numbers, k)
+		}
+	}
+	for k, t := range e.typesetters {
+		if t != nil && t.whole != nil {
+			if _, ok := dead[t.whole.font]; ok {
+				t.whole = nil
+				t.shaped = false
+			}
+		}
+		_ = k
 	}
 	e.dropScratch()
 	return evicted

@@ -417,7 +417,6 @@ type dwrite struct {
 	wrapFonts map[formatKey]*wrapFont
 	textSeed  maphash.Seed
 	frame     uint64
-	fontSeq   uint64
 	thin      map[uintptr]bool // whether a font face is too thin for antialiasing
 	modes     lruMap[dwriteModeKey, [2]uintptr]
 
@@ -798,9 +797,8 @@ func (e *dwrite) matchFace(coll uintptr, family string, weight int, italic bool)
 // draws its glyphs in the middle of a color face's cells (textGlyph).
 func (e *dwrite) fontOf(face uintptr, size float32, text, cell bool) *Font {
 	key := fontKey{face, size, text, cell}
-	e.fontSeq++
 	if f, ok := e.fonts[key]; ok {
-		f.used = e.fontSeq
+		f.used = e.frame
 		return f
 	}
 	call(face, comAddRef)
@@ -810,7 +808,7 @@ func (e *dwrite) fontOf(face uintptr, size float32, text, cell bool) *Font {
 	f := &Font{Size: size, Ascent: float32(m.ascent) * em, Descent: float32(m.descent) * em, LineGap: float32(m.lineGap) * em, native: face, thin: e.isThin(face), color: !text && isColor(face),
 		underlineTop: float32(m.underlinePosition) * em, underlineThick: float32(m.underlineThickness) * em,
 		strikeTop: float32(m.strikethroughPosition) * em, strikeThick: float32(m.strikethroughThickness) * em,
-		used: e.fontSeq}
+		used: e.frame}
 	if cell {
 		f.data = cellShifts{}
 	}
@@ -1494,7 +1492,7 @@ func (e *dwrite) positions(f *Font, scale float32, subpixel bool) (int, bool) {
 	case mode == renderingModeAliased || mode == renderingModeGDIClassic || mode == renderingModeGDINatural:
 		return 1, true
 	case subpixel && e.clearType:
-		if scale >= 1.5 || f.Size*scale >= 24 || f.cjk {
+		if f.Size*scale >= 34 {
 			return 1, true
 		}
 		return 2, true
@@ -2241,10 +2239,24 @@ func (e *dwrite) evictFonts(keep int) []*Font {
 		return 0
 	})
 	drop := len(all) - keep
+	dead := make(map[*Font]struct{}, drop)
 	evicted := make([]*Font, 0, drop)
 	for i := range drop {
 		delete(e.fonts, all[i].key)
+		dead[all[i].font] = struct{}{}
 		evicted = append(evicted, all[i].font)
+	}
+	for k, n := range e.numbers {
+		if n.usesAnyFont(dead) {
+			delete(e.numbers, k)
+		}
+	}
+	for k, w := range e.wholes {
+		if w != nil && w.whole != nil {
+			if _, ok := dead[w.whole.font]; ok {
+				delete(e.wholes, k)
+			}
+		}
 	}
 	e.dropScratch()
 	return evicted

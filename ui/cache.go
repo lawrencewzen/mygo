@@ -123,9 +123,10 @@ type layerCache struct {
 	w, h         int
 	ox, oy       float32
 	view         Rect
-	scale        float32
-	atlasGen     uint64
-	theme        Theme
+	scale            float32
+	atlasGen         uint64
+	paintedTextFrame uint64
+	theme            Theme
 	textParams   scene.TextParams
 	hadAnim      bool
 	painted      bool
@@ -147,7 +148,8 @@ func (kl keptLayer) draw(cv *Canvas, p *Painter, scale float32, w, h int, ox, oy
 		c.paintedFrame >= p.rt.lookFrame
 	if c.painted && !c.hadAnim &&
 		c.w == w && c.h == h && c.scale == scale &&
-		c.atlasGen == atlasGen && c.theme == th && c.textParams == tp &&
+		c.atlasGen == atlasGen && p.rt.text.EvictFrame() <= c.paintedTextFrame &&
+		c.theme == th && c.textParams == tp &&
 		(verHit || repaintHit) {
 		return true
 	}
@@ -185,6 +187,7 @@ func (kl keptLayer) draw(cv *Canvas, p *Painter, scale float32, w, h int, ox, oy
 	}
 	c.hasVer, c.ver, c.builtFrame, c.paintedFrame = kl.hasVer, kl.ver, p.rt.frame, p.rt.paintFrames
 	c.w, c.h, c.ox, c.oy, c.view, c.scale, c.atlasGen = w, h, ox, oy, view, scale, atlasGen
+	c.paintedTextFrame = p.rt.text.Frame()
 	c.theme, c.textParams, c.hadAnim, c.painted = th, tp, hadAnim, true
 	return false
 }

@@ -31,12 +31,21 @@ type Atlas struct {
 	// Lasting shelves span rows [0, bottom), transient ones [top, H).
 	shelves, transient []shelf
 	bottom, top        int
-	// free holds recycled lasting slots (padded w+1 by h+1) for in-place
-	// reuse without moving existing allocations or bumping gen.
-	free []freeSlot
+	// freeBuckets holds recycled lasting slots (padded w+1 by h+1) bucketed
+	// by rounded height for fast in-place reuse without moving existing
+	// allocations or bumping gen. pendingFree holds slots freed during the
+	// last two frames so GPU work referencing them finishes before reuse.
+	freeBuckets map[int][]freeSlot
+	freeCount   int
+	pendingFree [2][]freeSlot
 	// repackBuf is reused across Repack calls to avoid per-glyph heap allocs.
 	repackBuf []byte
 }
+
+// maxAtlasFreeSlots caps retained recycled slots to bound memory and scan cost.
+const maxAtlasFreeSlots = 512
+
+func freeBucket(h int) int { return (h + 3) / 4 }
 
 type atlasChange struct {
 	version uint64
@@ -102,48 +111,101 @@ func (a *Atlas) Alloc(w, h int) (x, y int, ok bool) {
 	return a.alloc(&a.shelves, false, w, h)
 }
 
-// Free returns a lasting w×h rectangle (originally returned by Alloc) for
-// in-place reuse by future Alloc calls. Existing allocations stay valid and
-// Generation does not change.
+// Free queues a lasting w×h rectangle (originally returned by Alloc) for
+// deferred in-place reuse after two AdvanceFrame calls so in-flight GPU work
+// and current-frame scenes cannot observe overwritten pixels. Existing
+// allocations stay valid and Generation does not change.
 func (a *Atlas) Free(x, y, w, h int) {
 	if w <= 0 || h <= 0 || x < 0 || y < 0 || x+w > a.W || y+h > a.H {
 		return
 	}
+	if a.freeCount+len(a.pendingFree[0])+len(a.pendingFree[1]) >= maxAtlasFreeSlots {
+		return
+	}
 	pw, ph := min(w+1, a.W-x), min(h+1, a.H-y)
-	a.free = append(a.free, freeSlot{x: x, y: y, w: pw, h: ph})
+	a.pendingFree[0] = append(a.pendingFree[0], freeSlot{x: x, y: y, w: pw, h: ph})
 }
 
-// FreeCount returns the number of recycled slots waiting for reuse.
-func (a *Atlas) FreeCount() int { return len(a.free) }
+// AdvanceFrame promotes slots freed two frames ago into the reusable free
+// buckets. Call once per frame after the previous frame finishes drawing.
+func (a *Atlas) AdvanceFrame() {
+	if len(a.pendingFree[1]) > 0 {
+		if a.freeBuckets == nil {
+			a.freeBuckets = make(map[int][]freeSlot)
+		}
+		for _, s := range a.pendingFree[1] {
+			if a.freeCount >= maxAtlasFreeSlots {
+				break
+			}
+			b := freeBucket(s.h)
+			a.freeBuckets[b] = append(a.freeBuckets[b], s)
+			a.freeCount++
+		}
+		a.pendingFree[1] = a.pendingFree[1][:0]
+	}
+	if len(a.pendingFree[0]) > 0 {
+		a.pendingFree[1] = append(a.pendingFree[1][:0], a.pendingFree[0]...)
+		a.pendingFree[0] = a.pendingFree[0][:0]
+	}
+}
+
+// FreeCount returns the number of reusable recycled slots (excluding pending
+// deferred slots).
+func (a *Atlas) FreeCount() int { return a.freeCount }
+
+func (a *Atlas) clearFree() {
+	clear(a.freeBuckets)
+	a.freeCount = 0
+	a.pendingFree[0] = a.pendingFree[0][:0]
+	a.pendingFree[1] = a.pendingFree[1][:0]
+}
 
 func (a *Atlas) allocFree(w, h int) (x, y int, ok bool) {
-	if len(a.free) == 0 || w <= 0 || h <= 0 {
+	if a.freeCount == 0 || w <= 0 || h <= 0 {
 		return 0, 0, false
 	}
 	pw, ph := w+1, h+1
-	best := -1
-	bestWaste := 0
-	for i, s := range a.free {
-		if s.w < pw || s.h < ph || s.h > ph+ph/4+2 || s.w > pw+max(pw/2, 8)+4 {
-			continue
-		}
-		waste := s.w*s.h - pw*ph
-		if best < 0 || waste < bestWaste {
-			best, bestWaste = i, waste
-			if waste == 0 {
-				break
+	maxH := ph + ph/4 + 2
+	maxW := pw + max(pw/2, 8) + 4
+	bMin, bMax := freeBucket(ph), freeBucket(maxH)
+	bestBucket, bestIdx, bestWaste := -1, -1, 0
+	for b := bMin; b <= bMax; b++ {
+		slots := a.freeBuckets[b]
+		for i, s := range slots {
+			if s.w < pw || s.h < ph || s.h > maxH || s.w > maxW {
+				continue
+			}
+			waste := s.w*s.h - pw*ph
+			if bestIdx < 0 || waste < bestWaste {
+				bestBucket, bestIdx, bestWaste = b, i, waste
+				if waste == 0 {
+					break
+				}
 			}
 		}
+		if bestIdx >= 0 && bestWaste == 0 {
+			break
+		}
 	}
-	if best < 0 {
+	if bestIdx < 0 {
 		return 0, 0, false
 	}
-	s := a.free[best]
-	last := len(a.free) - 1
-	a.free[best] = a.free[last]
-	a.free = a.free[:last]
-	if rem := s.w - pw; rem >= 8 {
-		a.free = append(a.free, freeSlot{x: s.x + pw, y: s.y, w: rem, h: s.h})
+	slots := a.freeBuckets[bestBucket]
+	s := slots[bestIdx]
+	last := len(slots) - 1
+	slots[bestIdx] = slots[last]
+	slots = slots[:last]
+	if len(slots) == 0 {
+		delete(a.freeBuckets, bestBucket)
+	} else {
+		a.freeBuckets[bestBucket] = slots
+	}
+	a.freeCount--
+	if rem := s.w - pw; rem >= 8 && a.freeCount < maxAtlasFreeSlots {
+		remSlot := freeSlot{x: s.x + pw, y: s.y, w: rem, h: s.h}
+		rb := freeBucket(remSlot.h)
+		a.freeBuckets[rb] = append(a.freeBuckets[rb], remSlot)
+		a.freeCount++
 	}
 	return s.x, s.y, true
 }
@@ -307,7 +369,7 @@ func (a *Atlas) Repack(rects []image.Rectangle) ([]image.Point, bool) {
 	}
 	a.Pix, a.repackBuf = dst, src
 	a.shelves, a.bottom = plan.shelves, plan.bottom
-	a.free = a.free[:0]
+	a.clearFree()
 	a.ResetTransient()
 	a.changedAll()
 	return pos, true
@@ -317,7 +379,7 @@ func (a *Atlas) Repack(rects []image.Rectangle) ([]image.Point, bool) {
 func (a *Atlas) Reset() {
 	clear(a.Pix)
 	a.shelves = a.shelves[:0]
-	a.free = a.free[:0]
+	a.clearFree()
 	a.bottom = 0
 	a.ResetTransient()
 	a.changedAll()

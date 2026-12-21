@@ -374,6 +374,9 @@ func (s *System) glyphLocked(f *Font, id uint32, scale, x float32, shade Shade, 
 		}
 	}
 	e.used = s.frame
+	if f != nil {
+		f.used = s.frame
+	}
 	g := e.GlyphImage
 	g.Left += carry
 	return g
@@ -516,8 +519,10 @@ func (s *System) alloc(color bool, w, h int) (int, int, bool) {
 	if x, y, ok := a.Alloc(w, h); ok {
 		return x, y, true
 	}
-	// Try recycling stale glyphs/runs/masks in-place without bumping AtlasGen
-	// or triggering a full 64MB Repack.
+	// Try recycling stale glyphs/runs/masks into the deferred free queue
+	// without bumping AtlasGen or triggering a full 64MB Repack.
+	// Slots freed this frame become reusable after 2 AdvanceFrame() calls;
+	// meanwhile, immediately retry if existing promoted free slots are available.
 	wantArea := max((w+1)*(h+1)*8, a.W*a.H/16)
 	if s.evictOldGlyphs(color, a, wantArea) {
 		if x, y, ok := a.Alloc(w, h); ok {
@@ -529,8 +534,8 @@ func (s *System) alloc(color bool, w, h int) (int, int, bool) {
 }
 
 // evictOldGlyphs frees lasting atlas slots unused for at least minGlyphEvictAge
-// frames (or at least 1 frame once already at MaxAtlasSize? No — keep the
-// minGlyphEvictAge safety invariant so cachedGlyphs never read stale UVs).
+// frames into the atlas's deferred free queue and monotonically advances
+// evictFrame so repaintParts/CacheVersion/cachedGlyphs never sample overwritten UVs.
 func (s *System) evictOldGlyphs(color bool, a *scene.Atlas, wantArea int) bool {
 	if s.frame < minGlyphEvictAge {
 		return false
@@ -580,6 +585,11 @@ func (s *System) evictOldGlyphs(color bool, a *scene.Atlas, wantArea int) bool {
 	if freed == 0 {
 		return false
 	}
+	s.bumpEvictFrame(maxUsed)
+	return true
+}
+
+func (s *System) bumpEvictFrame(maxUsed uint64) {
 	nextEvict := maxUsed + 1
 	for {
 		cur := s.evictFrame.Load()
@@ -587,7 +597,6 @@ func (s *System) evictOldGlyphs(color bool, a *scene.Atlas, wantArea int) bool {
 			break
 		}
 	}
-	return true
 }
 
 func (s *System) leftOut(color bool, w, h int) {

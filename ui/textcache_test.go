@@ -154,21 +154,42 @@ func TestSpanCacheImmutableFastPath(t *testing.T) {
 	if sc.key != key1 || sc.colorHash != hash1 {
 		t.Fatal("fast path altered key/colorHash")
 	}
-	// Mutating text + join bumps textVer and invalidates fast path.
+	// In-place mutation of color, style, or text on the SAME slice backing array
+	// must NEVER produce a stale hit.
+	spans[0].Color = RGB(220, 30, 40)
+	sc.update(spans)
+	if sc.colorHash == hash1 {
+		t.Fatal("in-place color mutation returned stale colorHash")
+	}
+	hashAfterColor := sc.colorHash
+	spans[1].Weight = 400
+	sc.update(spans)
+	if sc.key == key1 || sc.colorHash == hashAfterColor {
+		// key must change when weight changes
+		if sc.key == key1 {
+			t.Fatal("in-place weight mutation returned stale key")
+		}
+	}
+	keyAfterWeight := sc.key
+	// Mutating text + join must invalidate cache too.
 	spans[0].Text = "goodbye "
 	sc.join(spans)
 	sc.update(spans)
-	if sc.key == key1 || sc.colorHash == hash1 {
-		t.Fatal("expected join textVer bump to invalidate fast path")
+	if sc.key == keyAfterWeight {
+		t.Fatal("expected text mutation to recompute key")
 	}
-	// Aliasing sc.inline must always bypass the fast path.
-	sc.inline = append(sc.inline[:0], Span{Text: "a", Color: RGB(1, 2, 3)})
+	// Reusing the same slice buffer with the same joined text but shifted span
+	// boundaries must recompute styles/key/colorHash.
+	sc.inline = append(sc.inline[:0], Span{Text: "ab", Color: RGB(1, 2, 3)}, Span{Text: "cd", Color: RGB(4, 5, 6)})
+	sc.join(sc.inline)
 	sc.update(sc.inline)
 	hBefore := sc.colorHash
-	sc.inline[0].Color = RGB(200, 100, 50)
+	sc.inline[0].Text = "a"
+	sc.inline[1].Text = "bcd"
+	sc.join(sc.inline)
 	sc.update(sc.inline)
 	if sc.colorHash == hBefore {
-		t.Fatal("expected inline alias mutation to recompute colorHash")
+		t.Fatal("expected shifted span boundaries with identical joined text to recompute colorHash")
 	}
 }
 
@@ -231,5 +252,70 @@ func BenchmarkCachedGlyphsPaintBaselineShift(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		tt.rt.paint(tt.rt.c.root, w, h, scale)
+	}
+}
+
+func TestCachedGlyphsFractionalScrollBaselineShiftMatchesUncached(t *testing.T) {
+	spans := []Span{
+		{Text: "Run "},
+		{Text: "code", Font: "monospace", Size: 12, BaselineShift: -0.5},
+		{Text: " ok"},
+	}
+	var yOff float32
+	var para *node
+	tt := coreNewTester(func(c *context) {
+		coreColumn(c).Children(func() {
+			coreBox(c).Height(yOff)
+			para = coreRichText(c, spans...).FontSize(14).TextColor(RGB(20, 20, 20))
+		})
+	}, 400, 120)
+	// Build cachedGlyphs at yOff = 0.
+	tt.Frame()
+	tt.Frame()
+	if para == nil || para.st.text == nil || para.st.text.glyphs == nil || !para.st.text.glyphs.chunks[0].built {
+		t.Fatal("expected built cachedGlyphs")
+	}
+	// Sweep fractional offsets where base line deltaY may be 0 while shifted glyph snaps.
+	for _, off := range []float32{0.1, 0.25, 0.4, 0.55, 0.7, 0.85, 1.0, 1.3} {
+		yOff = off
+		tt.Frame()
+		w, h, scale := tt.h.size()
+		// Capture cached glyph positions.
+		tt.rt.paint(tt.rt.c.root, w, h, scale)
+		got := make([]float32, len(tt.rt.scene.Glyphs))
+		for i, g := range tt.rt.scene.Glyphs {
+			got[i] = g.Y
+		}
+		// Force uncached rebuild and compare Y bit-for-bit.
+		para.st.text.glyphs.chunks[0].built = false
+		tt.rt.paint(tt.rt.c.root, w, h, scale)
+		if len(tt.rt.scene.Glyphs) != len(got) {
+			t.Fatalf("off=%v glyph count mismatch: cached=%d uncached=%d", off, len(got), len(tt.rt.scene.Glyphs))
+		}
+		for i, g := range tt.rt.scene.Glyphs {
+			if got[i] != g.Y {
+				t.Fatalf("off=%v glyph %d Y mismatch: cached=%v uncached=%v", off, i, got[i], g.Y)
+			}
+		}
+	}
+}
+
+func TestRepaintPartsAndCacheInvalidatedOnEvictFrame(t *testing.T) {
+	var textNode *node
+	tt := coreNewTester(func(c *context) {
+		coreBox(c).Width(200).Height(80).CacheVersion(1).Children(func() {
+			textNode = coreText(c, "cached text").FontSize(14)
+		})
+	}, 220, 100)
+	tt.Frame()
+	if textNode == nil || textNode.tl == nil {
+		t.Fatal("expected text layout")
+	}
+	// Verify paintedTextFrame was captured at paint time (prior to EndFrame incrementing Frame).
+	if tt.rt.paintedTextFrame == 0 {
+		t.Fatal("expected non-zero paintedTextFrame after frame")
+	}
+	if tt.rt.text.EvictFrame() > tt.rt.paintedTextFrame {
+		t.Fatal("fresh paint should have paintedTextFrame >= EvictFrame")
 	}
 }

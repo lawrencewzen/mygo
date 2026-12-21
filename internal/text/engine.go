@@ -179,10 +179,7 @@ type Font struct {
 	// their glyphs in color (emoji), for the engines that ask (Core Text
 	// and DirectWrite).
 	shaded, thin, thickens, color bool
-	// cjk marks a font used to draw Han, Kana, or Hangul glyphs so engines
-	// can cap horizontal subpixel slots to 1 without extra per-glyph lookups.
-	cjk bool
-	// used records the most recent frame/sequence that accessed this Font,
+	// used records the most recent System frame that accessed this Font,
 	// for LRU font eviction instead of global flush.
 	used uint64
 	// The tops of the font's underline and strikethrough, in DIPs above

@@ -354,10 +354,10 @@ const (
 
 // cachedGlyphShift records a glyph whose Y differs from line.Baseline (e.g.
 // inline code BaselineShift or OpenType mark positioning) so cachedGlyphs can
-// reposition it accurately across vertical scroll / baseline snapping.
+// reposition it accurately across fractional scroll / baseline snapping.
 type cachedGlyphShift struct {
 	idx   int
-	dy    float32
+	gY    float32
 	baseY float32
 }
 
@@ -373,6 +373,8 @@ type cachedGlyphLine struct {
 type cachedGlyphChunk struct {
 	built      bool
 	builtFrame uint64
+	builtY     float32
+	builtDY    float32
 	glyphs     []scene.Glyph
 	shifts     []cachedGlyphShift
 	lines      []cachedGlyphLine
@@ -383,7 +385,7 @@ type cachedGlyphs struct {
 	textGen       uint64
 	atlasGen      uint64
 	scale         float32
-	x, dx, dy     float32
+	x, dx         float32
 	color         Color
 	opacity       float32
 	opaque        bool
