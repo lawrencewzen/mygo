@@ -145,10 +145,12 @@ func (rk *retainedKeeper) draw(cv *Canvas, p *Painter, scale float32, w, h int, 
 	if entry != nil && entry.hasHole {
 		return false
 	}
-	if rk.hit && entry != nil && entry.valid && entry.canvas == cv && cv.cache != nil && cv.cache.painted {
-		cc := cv.cache
-		if cc.w == w && cc.h == h && cc.scale == scale {
-			if p.rt.text.EvictFrame() <= entry.paintedTextFrame {
+	if rk.hit {
+		if entry != nil && entry.valid && entry.canvas == cv && cv.cache != nil && cv.cache.painted {
+			cc := cv.cache
+			if cc.w == w && cc.h == h && cc.scale == scale &&
+				entry.atlasGen == p.rt.text.AtlasGen() &&
+				p.rt.text.EvictFrame() <= entry.paintedTextFrame {
 				if entry.paintedTextFrame < p.minGlyphFrame {
 					p.minGlyphFrame = entry.paintedTextFrame
 				}
@@ -156,19 +158,15 @@ func (rk *retainedKeeper) draw(cv *Canvas, p *Painter, scale float32, w, h int, 
 				// emits a single OpImage quad referencing the existing canvas texture.
 				return true
 			}
-			// Atlas evicted a glyph referenced by this layer after build-time
-			// canHitRetainedLayer passed. On HIT e.first == nil, so painting now
-			// would overwrite the texture with an empty box; invalidate and
-			// schedule a full rebuild next frame instead.
+		}
+		// Any mismatch (dimensions, scale, AtlasGen, EvictFrame, or a second
+		// paint pass in the same frame after invalidation) must never fall
+		// through to kl.draw on a HIT node because buildFn was skipped and
+		// e.first == nil. Invalidate and schedule a full rebuild next frame.
+		if entry != nil {
 			entry.valid = false
 			p.rt.dirtyRetainedLayer(entry.id)
-			p.rt.animating = true
-			return true
 		}
-		// Dimensions or scale diverged (e.g. ancestor transform scaling):
-		// schedule a full rebuild next frame (rt.requestFrame is ignored while
-		// rt.inFrame is true) so the subtree paints crisply.
-		p.rt.dirtyRetainedLayer(entry.id)
 		p.rt.animating = true
 		return true
 	}
@@ -181,6 +179,7 @@ func (rk *retainedKeeper) draw(cv *Canvas, p *Painter, scale float32, w, h int, 
 		// Preserve build-time animation flags (e.g. Transition / Spring).
 		entry.hadAnim = entry.hadAnim || (cv.cache != nil && cv.cache.hadAnim)
 		if cv.cache != nil {
+			entry.atlasGen = cv.cache.atlasGen
 			entry.paintedTextFrame = cv.cache.paintedTextFrame
 			if entry.paintedTextFrame < p.minGlyphFrame {
 				p.minGlyphFrame = entry.paintedTextFrame

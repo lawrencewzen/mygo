@@ -880,6 +880,39 @@ func TestRetainLayerInvalidatedOnEvictFrame(t *testing.T) {
 	if cv.img.Version() != savedVer {
 		t.Fatal("mid-frame eviction guard must not overwrite existing canvas texture")
 	}
+
+	// Second paint pass in the same frame (e.g. after rt.text.Full() triggers
+	// rt.makeRoom()): entry.valid is now false, yet hitKeeper.draw MUST still
+	// return early without falling through to kl.draw on the empty HIT node.
+	hit2 := entry.hitKeeper.draw(cv, &tt.rt.painter, cc.scale, cc.w, cc.h, cc.ox, cc.oy, cc.view, func(cp *Painter) {
+		t.Fatal("second hitKeeper.draw in same frame must not invoke paint fn on empty HIT node")
+	})
+	if !hit2 || entry.valid || !entry.dirty || !tt.rt.animating {
+		t.Fatalf("second same-frame hitKeeper.draw: hit=%v valid=%v dirty=%v animating=%v",
+			hit2, entry.valid, entry.dirty, tt.rt.animating)
+	}
+	if cv.img.Version() != savedVer {
+		t.Fatal("second same-frame hitKeeper.draw must not overwrite existing canvas texture")
+	}
+
+	// Intra-frame AtlasGen mismatch (e.g. makeRoom repacked atlas without
+	// bumping EvictFrame): hitKeeper.draw must invalidate and schedule rebuild
+	// next frame without falling through to kl.draw.
+	entry.paintedTextFrame = tt.rt.text.EvictFrame()
+	entry.atlasGen = tt.rt.text.AtlasGen() - 1
+	entry.valid = true
+	entry.dirty = false
+	tt.rt.animating = false
+	hit3 := entry.hitKeeper.draw(cv, &tt.rt.painter, cc.scale, cc.w, cc.h, cc.ox, cc.oy, cc.view, func(cp *Painter) {
+		t.Fatal("hitKeeper.draw must not invoke paint fn on intra-frame AtlasGen mismatch")
+	})
+	if !hit3 || entry.valid || !entry.dirty || !tt.rt.animating {
+		t.Fatalf("intra-frame AtlasGen mismatch: hit=%v valid=%v dirty=%v animating=%v",
+			hit3, entry.valid, entry.dirty, tt.rt.animating)
+	}
+	if cv.img.Version() != savedVer {
+		t.Fatal("intra-frame AtlasGen guard must not overwrite existing canvas texture")
+	}
 }
 
 // TestRetainLayerAndCacheVersionEmitRegions verifies balanced OpBeginRegion /
