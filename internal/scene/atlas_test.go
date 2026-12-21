@@ -122,3 +122,93 @@ func TestAtlasRepackAndGrow(t *testing.T) {
 		t.Error("no room after growing")
 	}
 }
+
+func TestAtlasGrowToSingleAlloc(t *testing.T) {
+	a := NewAtlas(4, 1, 1)
+	gen0 := a.Generation()
+	if !a.GrowTo(1024, 1024) {
+		t.Fatal("expected GrowTo to succeed")
+	}
+	if a.W != 1024 || a.H != 1024 {
+		t.Fatalf("got %dx%d, want 1024x1024", a.W, a.H)
+	}
+	if a.Generation() != gen0+1 {
+		t.Fatalf("expected exactly 1 generation bump, got %d -> %d", gen0, a.Generation())
+	}
+	if a.GrowTo(512, 512) {
+		t.Error("GrowTo should return false when already large enough")
+	}
+}
+
+func TestAtlasFreeAndInPlaceReuse(t *testing.T) {
+	a := NewAtlas(4, 64, 64)
+	x1, y1, ok := a.Alloc(20, 20)
+	if !ok {
+		t.Fatal("alloc 1 failed")
+	}
+	x2, y2, ok := a.Alloc(20, 20)
+	if !ok {
+		t.Fatal("alloc 2 failed")
+	}
+	bottomBefore := a.bottom
+	genBefore := a.Generation()
+	a.Free(x1, y1, 20, 20)
+	a.Free(x2, y2, 20, 20)
+	if a.FreeCount() != 2 {
+		t.Fatalf("FreeCount = %d, want 2", a.FreeCount())
+	}
+	rx, ry, ok := a.Alloc(20, 20)
+	if !ok {
+		t.Fatal("realloc failed")
+	}
+	if (rx != x1 || ry != y1) && (rx != x2 || ry != y2) {
+		t.Fatalf("reused (%d,%d), want (%d,%d) or (%d,%d)", rx, ry, x1, y1, x2, y2)
+	}
+	if a.Generation() != genBefore {
+		t.Fatalf("in-place reuse bumped Generation from %d to %d", genBefore, a.Generation())
+	}
+	if a.bottom != bottomBefore {
+		t.Fatalf("in-place reuse grew bottom from %d to %d", bottomBefore, a.bottom)
+	}
+	// Verify larger slot splits horizontal remainder cleanly.
+	a.Free(rx, ry, 20, 20)
+	sx, sy, ok := a.Alloc(8, 20)
+	if !ok || ((sx != x1 || sy != y1) && (sx != x2 || sy != y2)) {
+		t.Fatalf("expected split reuse at (%d,%d) or (%d,%d), got (%d,%d) ok=%v", x1, y1, x2, y2, sx, sy, ok)
+	}
+	if a.FreeCount() < 2 {
+		t.Errorf("expected remainder split slot to be kept, FreeCount=%d", a.FreeCount())
+	}
+}
+
+func BenchmarkAtlasRepack(b *testing.B) {
+	a := NewAtlas(4, 1024, 1024)
+	var rects []image.Rectangle
+	pix := make([]byte, 24*24*4)
+	for i := range 500 {
+		w := 12 + (i % 13)
+		h := 14 + (i % 11)
+		x, y, ok := a.Alloc(w, h)
+		if !ok {
+			break
+		}
+		a.Put(x, y, w, h, pix, w*4)
+		rects = append(rects, image.Rect(x, y, x+w, y+h))
+	}
+	// Warm repackBuf once to measure steady-state double-buffer reuse.
+	if pos, ok := a.Repack(rects); ok {
+		for i := range rects {
+			rects[i] = image.Rect(pos[i].X, pos[i].Y, pos[i].X+rects[i].Dx(), pos[i].Y+rects[i].Dy())
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		pos, ok := a.Repack(rects)
+		if !ok {
+			b.Fatal("Repack failed")
+		}
+		for i := range rects {
+			rects[i] = image.Rect(pos[i].X, pos[i].Y, pos[i].X+rects[i].Dx(), pos[i].Y+rects[i].Dy())
+		}
+	}
+}

@@ -27,6 +27,9 @@ func (s *System) breakLines(text []rune, style Style, spans []Span, width, inden
 	if width <= 0 {
 		return e.shape(text, style, spans, 0, rtl, wholeWords)
 	}
+	if lines := s.wrapFromShaped(text, style, spans, width, indent, rtl, wholeWords, hy); lines != nil {
+		return lines
+	}
 	pads := padded(spans)
 	if indent <= 0 && hy == nil && !pads {
 		return e.shape(text, style, spans, width, rtl, wholeWords)

@@ -1856,11 +1856,19 @@ func TestLayoutKeptAcrossFontFlush(t *testing.T) {
 	}
 	kept := s.Layout(Params{Text: "Saved", Style: Style{Size: 13}})
 	before := layoutInk(t, s, kept)
+	atlasGenBefore := s.AtlasGen()
 	for i := 0; f.fontCount() <= maxFonts; i++ {
 		s.Layout(Params{Text: "Hi", Style: Style{Size: 20 + float32(i)/10}})
 	}
 	s.EndFrame()
-	if f.fontCount() != 0 {
+	if _, hasLRU := s.engine().(fontEvictor); hasLRU {
+		if f.fontCount() > maxFonts || f.fontCount() == 0 {
+			t.Fatalf("%d fonts after LRU eviction (want 1..%d)", f.fontCount(), maxFonts)
+		}
+		if s.AtlasGen() != atlasGenBefore {
+			t.Fatalf("LRU font eviction bumped atlasGen from %d to %d", atlasGenBefore, s.AtlasGen())
+		}
+	} else if f.fontCount() != 0 {
 		t.Fatalf("%d fonts after letting go of them", f.fontCount())
 	}
 	// The fonts nothing refers to are released.

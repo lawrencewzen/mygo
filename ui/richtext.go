@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf8"
+	"unsafe"
+	"weak"
 
 	"github.com/egoist/mygo/internal/text"
 )
@@ -209,6 +211,13 @@ type spanCache struct {
 	// inline holds the spans of a paragraph with elements inside it, its
 	// own and theirs, made again each frame (inlineSpans).
 	inline []Span
+	// Immutable slice-header fast path for update(): weak pointer avoids
+	// pinning callers' strings alive while preventing ABA address reuse.
+	lastSpanPtr weak.Pointer[Span]
+	lastSpanLen int
+	lastSpanCap int
+	textVer     uint64
+	lastTextVer uint64
 }
 
 // spanCache returns the element's spanCache, making it the first time.
@@ -238,13 +247,23 @@ func (sc *spanCache) join(spans []Span) string {
 		b.WriteString(s.Text)
 	}
 	sc.text = b.String()
+	sc.textVer++
 	return sc.text
 }
 
 // update makes the styles of the cache those of spans, unless they are
-// already.
+// already. When spans has the exact same live backing slice header (pointer,
+// length, cap) and content version as the previous update (and does not alias
+// the mutable inline buffer), it returns in O(1) without scanning runes or
+// recomputing the FNV color hash.
 func (sc *spanCache) update(spans []Span) {
-	same := len(spans) == len(sc.styles) && sc.key != ""
+	n := len(spans)
+	aliasesInline := n > 0 && len(sc.inline) > 0 && unsafe.SliceData(spans) == unsafe.SliceData(sc.inline)
+	if n > 0 && sc.key != "" && !aliasesInline && sc.lastTextVer == sc.textVer &&
+		n == sc.lastSpanLen && cap(spans) == sc.lastSpanCap && sc.lastSpanPtr.Value() == &spans[0] {
+		return
+	}
+	same := n == len(sc.styles) && sc.key != ""
 	end := 0
 	paints := false
 	var ch uint64 = 14695981039346656037
@@ -263,16 +282,25 @@ func (sc *spanCache) update(spans []Span) {
 	}
 	sc.paints = paints
 	sc.colorHash = ch
-	if same {
-		return
+	if !same {
+		sc.styles = sc.styles[:0]
+		end = 0
+		for _, s := range spans {
+			end += utf8.RuneCountInString(s.Text)
+			sc.styles = append(sc.styles, spanStyle(s, end))
+		}
+		sc.key = text.EncodeSpans(sc.styles)
 	}
-	sc.styles = sc.styles[:0]
-	end = 0
-	for _, s := range spans {
-		end += utf8.RuneCountInString(s.Text)
-		sc.styles = append(sc.styles, spanStyle(s, end))
+	if n > 0 && !aliasesInline {
+		sc.lastSpanPtr = weak.Make(&spans[0])
+		sc.lastSpanLen = n
+		sc.lastSpanCap = cap(spans)
+		sc.lastTextVer = sc.textVer
+	} else {
+		sc.lastSpanPtr = weak.Pointer[Span]{}
+		sc.lastSpanLen = 0
+		sc.lastSpanCap = 0
 	}
-	sc.key = text.EncodeSpans(sc.styles)
 }
 
 // spanStyle returns the style of a span ending at rune end, for its

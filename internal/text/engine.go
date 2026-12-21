@@ -179,6 +179,12 @@ type Font struct {
 	// their glyphs in color (emoji), for the engines that ask (Core Text
 	// and DirectWrite).
 	shaded, thin, thickens, color bool
+	// cjk marks a font used to draw Han, Kana, or Hangul glyphs so engines
+	// can cap horizontal subpixel slots to 1 without extra per-glyph lookups.
+	cjk bool
+	// used records the most recent frame/sequence that accessed this Font,
+	// for LRU font eviction instead of global flush.
+	used uint64
 	// The tops of the font's underline and strikethrough, in DIPs above
 	// the baseline, and their thickness, for engines that decorate with
 	// them (DirectWrite and Pango).
@@ -224,8 +230,14 @@ func (d *deadFonts) add(native uintptr) {
 // releaseDead releases the native fonts of the Fonts found unreachable
 // since it last ran, and reports whether any were released.
 func (n *nativeFonts) releaseDead(release func(native uintptr)) bool {
+	return len(n.releaseDeadHandles(release)) > 0
+}
+
+// releaseDeadHandles releases the native fonts of the Fonts found unreachable
+// since it last ran, and returns the released native handles.
+func (n *nativeFonts) releaseDeadHandles(release func(native uintptr)) []uintptr {
 	if n.dead == nil {
-		return false
+		return nil
 	}
 	n.dead.mu.Lock()
 	dead := n.dead.native
@@ -234,7 +246,7 @@ func (n *nativeFonts) releaseDead(release func(native uintptr)) bool {
 	for _, native := range dead {
 		release(native)
 	}
-	return len(dead) > 0
+	return dead
 }
 
 // generic names the families "system-ui", "sans-serif", "serif" and

@@ -160,6 +160,11 @@ func TestContentTransitionAcrossFontFlush(t *testing.T) {
 	gen := tt.rt.text.Generation()
 	flushed, fadedAfter := 0, 0
 	for flushed == 0 || frame < flushed+12 {
+		if frame > 600 && flushed == 0 {
+			// LRU font eviction no longer flushes Generation globally at maxFonts;
+			// explicitly trigger Forget() mid-fade to still test #982.
+			tt.rt.text.Forget()
+		}
 		if frame > 1000 {
 			t.Fatal("the text system never let go of its fonts")
 		}

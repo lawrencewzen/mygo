@@ -257,8 +257,14 @@ func TestCoreTextKeptTypesetter(t *testing.T) {
 	}
 	e := kept.engine().(*coreText)
 	// The first text is all ASCII: in Japanese, it shapes as in no language.
-	if want := len(texts)*len(styles) - 1; len(e.typesetters) != want {
-		t.Errorf("%d typesetters kept, want one for each of the %d shapings", len(e.typesetters), want)
+	// CJK / LetterSpacing entries served by shapedParaCache avoid creating
+	// CoreText typesetters altogether.
+	keptParas := 0
+	if kept.shapedParas != nil {
+		keptParas = kept.shapedParas.lru.len()
+	}
+	if want := len(texts)*len(styles) - 1; len(e.typesetters)+keptParas != want {
+		t.Errorf("%d typesetters + %d shapedParas kept, want %d total", len(e.typesetters), keptParas, want)
 	}
 }
 

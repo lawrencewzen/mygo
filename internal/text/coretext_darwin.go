@@ -407,8 +407,8 @@ type coreText struct {
 	// (Style.TabSize), owned.
 	tabStyles map[tabStyleKey]uintptr
 
-	primary map[Style]uintptr // the CTFont of each style
-	fonts   map[uint][]*Font  // by CFHash of their CTFont
+	primary lruMap[Style, uintptr] // the CTFont of each style (LRU)
+	fonts   map[uint][]*Font       // by CFHash of their CTFont
 	// native finds Fonts by their CTFont, which they retain until they
 	// are unreachable (nativeFonts).
 	native map[uintptr]*Font
@@ -434,6 +434,7 @@ type coreText struct {
 	// wrapFonts holds what wrapping keeps for fonts (wrapKept).
 	wrapFonts map[uintptr]*wrapFont
 	frame     uint64
+	fontSeq   uint64
 	// seg and breaks find where lines may break (lineBreaks).
 	seg    segmenter.Segmenter
 	breaks []bool
@@ -483,7 +484,7 @@ func newCoreText() (*coreText, error) {
 		return nil, err
 	}
 	e := &coreText{
-		primary:     map[Style]uintptr{},
+		primary:     newLRUMap[Style, uintptr](256),
 		fonts:       map[uint][]*Font{},
 		native:      map[uintptr]*Font{},
 		oblique:     map[*Font]*Font{},
@@ -681,14 +682,11 @@ func namedDesc(family string, weight int, italic bool) uintptr {
 	return ct.descriptorMatching(desc, set)
 }
 
-// ctFont returns the CTFont of a style.
+// ctFont returns the CTFont of a style using LRU eviction.
 func (e *coreText) ctFont(style Style) uintptr {
 	key := Style{Family: style.Family, Size: style.FontSize(), Weight: style.weight(), Italic: style.Italic, Features: style.Features}
-	if f, ok := e.primary[key]; ok {
+	if f, ok := e.primary.get(key); ok {
 		return f
-	}
-	if len(e.primary) >= 256 {
-		e.forgetPrimary()
 	}
 	if key.Features != "" {
 		// The font without the features, with them.
@@ -700,7 +698,9 @@ func (e *coreText) ctFont(style Style) uintptr {
 		} else {
 			ct.retain(font)
 		}
-		e.primary[key] = font
+		if _, evicted, ok := e.primary.put(key, font); ok && evicted != 0 {
+			e.dropPrimaryFont(evicted)
+		}
 		return font
 	}
 	var font uintptr
@@ -760,7 +760,9 @@ func (e *coreText) ctFont(style Style) uintptr {
 			}
 		}
 	}
-	e.primary[key] = font
+	if _, evicted, ok := e.primary.put(key, font); ok && evicted != 0 {
+		e.dropPrimaryFont(evicted)
+	}
 	return font
 }
 
@@ -951,12 +953,15 @@ func (e *coreText) font(style Style) *Font {
 
 // fontOf returns the Font of a CTFont.
 func (e *coreText) fontOf(font uintptr) *Font {
+	e.fontSeq++
 	if f, ok := e.native[font]; ok {
+		f.used = e.fontSeq
 		return f
 	}
 	h := ct.hash(font)
 	for _, f := range e.fonts[h] {
 		if f.native == font || ct.equal(f.native, font) {
+			f.used = e.fontSeq
 			return f
 		}
 	}
@@ -972,6 +977,7 @@ func (e *coreText) fontOf(font uintptr) *Font {
 		// Smoothing thickens glyphs, whatever the user's setting.
 		thickens: !color,
 		color:    color,
+		used:     e.fontSeq,
 	}
 	e.own(f)
 	e.fonts[h] = append(e.fonts[h], f)
@@ -1312,15 +1318,15 @@ func penAdvances(runs []shapedRun) {
 	}
 }
 
-// positions follows Core Graphics' subpixel quantization, which AppKit
-// leaves on: glyphs go to the position left of their pen, among fewer the
-// larger they are, at most five a pixel and one from 34 pixels an em.
+// positions follows Core Graphics' subpixel quantization, capped at 2
+// positions per pixel (1 for CJK or >= 34px) to reduce atlas bloat while
+// preserving TestPlacement's 2-position contract at 26px.
 func (e *coreText) positions(f *Font, scale float32, _ bool) (int, bool) {
 	px := float64(f.Size * scale)
-	if px <= 0 {
+	if px <= 0 || px >= 34 || f.cjk {
 		return 1, false
 	}
-	return min(5, max(1, int(math.Ceil(100/(3*px)-1e-9)))), false
+	return min(2, max(1, int(math.Ceil(100/(3*px)-1e-9)))), false
 }
 
 // baseline is the whole pixel at or below y: Core Graphics draws a glyph
@@ -1760,12 +1766,35 @@ func (e *coreText) register(data []byte, family string) error {
 	return nil
 }
 
+// dropPrimaryFont releases one evicted primary CTFont and only the cached
+// attrs/typesetters/wrapFonts/numbers referencing it.
+func (e *coreText) dropPrimaryFont(f uintptr) {
+	for k, a := range e.attrs {
+		if k.font == f {
+			ct.release(a)
+			delete(e.attrs, k)
+		}
+	}
+	for k, t := range e.typesetters {
+		if t.font == f {
+			e.dropTypesetter(k, t)
+		}
+	}
+	delete(e.wrapFonts, f)
+	for k := range e.numbers {
+		if k.font == f {
+			delete(e.numbers, k)
+		}
+	}
+	ct.release(f)
+}
+
 // forgetPrimary lets go of the fonts of styles, and of their attributes.
 func (e *coreText) forgetPrimary() {
-	for _, f := range e.primary {
+	e.primary.forEach(func(_ Style, f uintptr) {
 		ct.release(f)
-	}
-	clear(e.primary)
+	})
+	e.primary.clear()
 	for _, a := range e.attrs {
 		ct.release(a)
 	}
@@ -1794,6 +1823,70 @@ func (e *coreText) forgetFonts() {
 	clear(e.numbers)
 	clear(e.wrapFonts)
 	e.dropScratch()
+}
+
+// evictFonts evicts the least-recently-used Fonts so at most keep remain.
+func (e *coreText) evictFonts(keep int) []*Font {
+	total := e.fontCount()
+	if total <= keep {
+		return nil
+	}
+	type entry struct {
+		hash uint
+		font *Font
+	}
+	all := make([]entry, 0, total)
+	for h, fs := range e.fonts {
+		for _, f := range fs {
+			all = append(all, entry{h, f})
+		}
+	}
+	slices.SortFunc(all, func(a, b entry) int {
+		if a.font.used < b.font.used {
+			return -1
+		}
+		if a.font.used > b.font.used {
+			return 1
+		}
+		return 0
+	})
+	drop := len(all) - keep
+	dead := make(map[*Font]struct{}, drop)
+	evicted := make([]*Font, 0, drop)
+	for i := range drop {
+		f := all[i].font
+		dead[f] = struct{}{}
+		evicted = append(evicted, f)
+		delete(e.native, f.native)
+		delete(e.oblique, f)
+	}
+	for k, v := range e.oblique {
+		if _, ok := dead[v]; ok {
+			delete(e.oblique, k)
+		}
+	}
+	for i := range drop {
+		h, target := all[i].hash, all[i].font
+		fs := e.fonts[h]
+		for j, f := range fs {
+			if f == target {
+				fs = append(fs[:j], fs[j+1:]...)
+				break
+			}
+		}
+		if len(fs) == 0 {
+			delete(e.fonts, h)
+		} else {
+			e.fonts[h] = fs
+		}
+	}
+	for k := range e.bands {
+		if _, ok := dead[k.font]; ok {
+			delete(e.bands, k)
+		}
+	}
+	e.dropScratch()
+	return evicted
 }
 
 // releaseFonts releases the CTFonts of the Fonts nothing refers to.

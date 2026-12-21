@@ -455,8 +455,11 @@ type System struct {
 	// (RegisterAppFont) itself: appFonts of them so far.
 	apart    bool
 	appFonts int
-	// fonts caches the font of each style.
-	fonts map[Style]*Font
+	// fonts caches the font of each style via LRU (no full clear cliff).
+	fonts lruMap[Style, *Font]
+	// shapedParas holds width-independent unwrapped shaping + break tables
+	// for CJK, mixed CJK+Latin, and multi-span RichText.
+	shapedParas *shapedParaCache
 
 	// Layouts are kept by recency within a memory budget, not by how
 	// many frames a scrolling window has drawn.
@@ -465,8 +468,10 @@ type System struct {
 	layoutBytes      int
 	transientLayouts map[Params]*cached
 	tOldest, tNewest *cached
-	atlasGen       atomic.Uint64
-	frame          uint64
+	atlasGen         atomic.Uint64
+	evictFrame       atomic.Uint64
+	frameAtomic      atomic.Uint64
+	frame            uint64
 	// made counts the layouts made (LayoutsMade), and gen the times the
 	// system forgot its layouts (Generation).
 	made, gen uint64
@@ -548,7 +553,7 @@ var shared = sync.OnceValue(newSystem)
 
 func newSystem() *System {
 	return &System{
-		fonts:     map[Style]*Font{},
+		fonts:     newLRUMap[Style, *Font](maxSystemFonts),
 		layouts:   map[Params]*cached{},
 		marks:     map[markKey]float32{},
 		glyphs:    map[glyphKey]*atlasEntry{},
@@ -559,7 +564,7 @@ func newSystem() *System {
 		recent:    map[uint64]uint64{},
 		MaskAtlas: scene.NewAtlas(1, 256, 256),
 		// Most interfaces have no color or subpixel glyphs. Keep just a
-		// transparent texel until one asks for room.
+		// transparent texel until one asks for room (jumps to minColorAtlasSize).
 		ColorAtlas: scene.NewAtlas(4, 1, 1),
 	}
 }
@@ -639,9 +644,18 @@ func (s *System) engine() engine {
 	return s.eng
 }
 
-// maxFonts is how many Fonts an engine keeps before the System lets them
-// go: a Font holds a font of the system at one size.
-const maxFonts = 512
+// maxFonts is how many Fonts an engine keeps before the System evicts the
+// least recently used ones: a Font holds a font of the system at one size.
+const (
+	maxFonts       = 512
+	maxSystemFonts = 1024
+)
+
+// fontEvictor is an engine that can evict least-recently-used Fonts down to
+// keep entries without flushing all caches or bumping AtlasGen.
+type fontEvictor interface {
+	evictFonts(keep int) []*Font
+}
 
 // fontForgetter is an engine whose Fonts the System lets go of when they
 // are many. forgetFonts forgets the Fonts made so far without releasing
@@ -689,7 +703,10 @@ func (s *System) SetFontRendering(antialias, hinting, subpixels string) {
 	if f, ok := s.eng.(fontRenderer); ok {
 		f.setFontRendering(antialias, hinting, subpixels)
 		s.gen++
-		clear(s.fonts)
+		s.fonts.clear()
+		if s.shapedParas != nil {
+			s.shapedParas.clear()
+		}
 		s.clearLayouts()
 		clear(s.marks)
 		clear(s.glyphs)
@@ -713,7 +730,10 @@ func (s *System) SetUIFamily(family string) {
 	if u, ok := s.eng.(uiFamilySetter); ok {
 		u.setUIFamily(family)
 		s.gen++
-		clear(s.fonts)
+		s.fonts.clear()
+		if s.shapedParas != nil {
+			s.shapedParas.clear()
+		}
 		s.clearLayouts()
 		clear(s.marks)
 	}
@@ -732,6 +752,9 @@ func (s *System) SetLanguage(tag string) {
 	}
 	s.lang = tag
 	s.gen++
+	if s.shapedParas != nil {
+		s.shapedParas.clear()
+	}
 	s.clearLayouts()
 	clear(s.marks)
 }
@@ -806,7 +829,10 @@ func (s *System) fontsChanged() {
 	s.families, s.listed = nil, false
 	s.familiesGen++
 	s.gen++
-	clear(s.fonts)
+	s.fonts.clear()
+	if s.shapedParas != nil {
+		s.shapedParas.clear()
+	}
 	s.clearLayouts()
 	clear(s.marks)
 }
@@ -886,12 +912,51 @@ func (s *System) forgetAll(f fontForgetter) {
 	s.gen++
 	s.atlasGen.Add(1)
 	s.clearLayouts()
+	if s.shapedParas != nil {
+		s.shapedParas.clear()
+	}
 	clear(s.marks)
-	clear(s.fonts)
+	s.fonts.clear()
 	clear(s.glyphs)
 	clear(s.places)
 	clear(s.runs)
 	f.forgetFonts()
+}
+
+// evictOldFonts drops least-recently-used fonts from the engine and removes
+// only entries referencing those evicted fonts, preserving hot layouts,
+// glyphs, and atlasGen.
+func (s *System) evictOldFonts(ev fontEvictor) {
+	evicted := ev.evictFonts(maxFonts)
+	if len(evicted) == 0 {
+		return
+	}
+	dead := make(map[*Font]struct{}, len(evicted))
+	for _, ft := range evicted {
+		dead[ft] = struct{}{}
+	}
+	s.fonts.deleteIf(func(_ Style, ft *Font) bool {
+		_, ok := dead[ft]
+		return ok
+	})
+	for k := range s.glyphs {
+		if _, ok := dead[k.font]; ok {
+			delete(s.glyphs, k)
+		}
+	}
+	for k := range s.places {
+		if _, ok := dead[k.font]; ok {
+			delete(s.places, k)
+		}
+	}
+	for k := range s.runs {
+		if _, ok := dead[k.font]; ok {
+			delete(s.runs, k)
+		}
+	}
+	if s.shapedParas != nil {
+		s.shapedParas.dropFonts(dead)
+	}
 }
 
 // Forget lets go of what the System can make again: layouts, fonts, glyphs,
@@ -917,6 +982,7 @@ func (s *System) EndFrame() {
 		}
 	}
 	s.frame++
+	s.frameAtomic.Store(s.frame)
 	if k, ok := s.eng.(shapingKeeper); ok {
 		k.endFrame()
 	}
@@ -925,13 +991,13 @@ func (s *System) EndFrame() {
 		f.releaseFonts()
 	}
 	if ok && f.fontCount() > maxFonts {
-		// Fonts pile up with sizes, as with animated ones: let them all go,
-		// with what refers to them. The atlas takes back the room of their
-		// glyphs as it makes room; the next frame lays out and draws its
-		// text anew. Layouts kept elsewhere keep their Fonts, which still
-		// draw, and go once nothing refers to them.
-		s.forgetAll(f)
-		return
+		if ev, hasLRU := s.eng.(fontEvictor); hasLRU {
+			s.evictOldFonts(ev)
+		} else {
+			// Fallback for engines without LRU font eviction.
+			s.forgetAll(f)
+			return
+		}
 	}
 	for s.oldest != nil && s.overLayoutBudget(0) {
 		s.removeLayout(s.oldest)
@@ -949,6 +1015,9 @@ func (s *System) EndFrame() {
 func (s *System) ReleaseShaping() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.shapedParas != nil {
+		s.shapedParas.clear()
+	}
 	if k, ok := s.eng.(shapingKeeper); ok {
 		k.releaseShaping()
 	}
@@ -964,7 +1033,20 @@ func (s *System) Layout(p Params) *Layout { return s.LayoutFrom(nil, p) }
 // lays out alike, its lines aligned anew, rather than shaped again; at the
 // left of their box, it shares them. So does the text's layout without a
 // width, once made.
+// quantizeWidth rounds wrapping widths >= 1 DIP up to 0.5 DIP increments so
+// splitter drags and sub-pixel rounding jitter share layout cache entries
+// without forcing text measured at its exact width to wrap prematurely.
+// Exact widths are preserved for Justify, Balance, NoWrap, MaxLines, and
+// non-Start alignments.
+func quantizeWidth(p Params) float32 {
+	if p.Width < 1 || p.NoWrap || p.Justify || p.Balance || p.MaxLines > 0 || p.Align != Start {
+		return p.Width
+	}
+	return float32(math.Ceil(float64(p.Width)*2)) / 2
+}
+
 func (s *System) LayoutFrom(l *Layout, p Params) *Layout {
+	p.Width = quantizeWidth(p)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.takeAppFonts()
@@ -1133,8 +1215,8 @@ const (
 	maxLiveLayoutBytes  = 128 << 20
 	maxLayoutBytes      = 32 << 20
 	maxLargeLayoutBytes = maxLiveLayoutBytes / 2
-	maxLayouts          = 8192
-	maxTransientLayouts = 64
+	maxLayouts          = 32768
+	maxTransientLayouts = 512
 )
 
 // roomBesideLive tells whether n more bytes fit within the live budget by
@@ -1281,17 +1363,14 @@ func (s *System) Metrics(style Style) (ascent, descent, lineHeight float32) {
 	return m.ascent, m.descent, m.lineHeight
 }
 
-// font returns the font of a style.
+// font returns the font of a style using LRU eviction.
 func (s *System) font(style Style) *Font {
 	key := Style{Family: style.Family, Size: style.FontSize(), Weight: style.weight(), Italic: style.Italic}
-	if f, ok := s.fonts[key]; ok {
+	if f, ok := s.fonts.get(key); ok {
 		return f
 	}
 	f := s.engine().font(key)
-	if len(s.fonts) >= 1024 {
-		clear(s.fonts)
-	}
-	s.fonts[key] = f
+	s.fonts.put(key, f)
 	return f
 }
 
@@ -1700,6 +1779,9 @@ func line(p Params, text []rune, sl shapedLine, offset int, rtl bool, m lineMetr
 					next = starts[i+1]
 				}
 				g.Runes = max(next-g.Cluster, 1)
+				if g.Font != nil && !g.Font.cjk && g.Cluster >= 0 && g.Cluster < len(text) && isCJKRune(text[g.Cluster]) {
+					g.Font.cjk = true
+				}
 				if sp := spanAt(spans, g.Cluster); sp != nil {
 					// A span shifted off the baseline takes its glyphs and
 					// the room they need with it.
