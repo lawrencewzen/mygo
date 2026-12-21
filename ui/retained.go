@@ -410,6 +410,28 @@ func (rt *engine) ensureRetainedLayer(id uint64) *retainedEntry {
 	return entry
 }
 
+func (rt *engine) hasHitRetainedLayer() bool {
+	for _, entry := range rt.retainedLayers {
+		if entry != nil && entry.hit && entry.activeFrame == rt.frame {
+			return true
+		}
+	}
+	return false
+}
+
+// ensureRetainedBuilt rebuilds once without enabling rt.access when any
+// active RetainLayer skipped its subtree on the last frame, so accessibility
+// and automation queries see live nodes without turning off RetainLayer
+// caching for subsequent frames.
+func (rt *engine) ensureRetainedBuilt() {
+	if rt.access || rt.inFrame || rt.closed || !rt.hasHitRetainedLayer() {
+		return
+	}
+	rt.accessProbe = true
+	defer func() { rt.accessProbe = false }()
+	rt.runFrame()
+}
+
 func (rt *engine) isRetainedActive(id uint64) (*retainedEntry, bool) {
 	if len(rt.retainedLayers) == 0 {
 		return nil, false
@@ -457,7 +479,7 @@ func (rt *engine) canHitRetainedLayer(entry *retainedEntry, e *node, spec LayerS
 		return false
 	}
 	// Global modes requiring live subtrees.
-	if rt.insp.open || rt.access || rt.drag != nil || rt.incoming != nil ||
+	if rt.insp.open || rt.access || rt.accessProbe || rt.drag != nil || rt.incoming != nil ||
 		len(rt.exits) > 0 || len(rt.bouncing) > 0 || len(rt.snapping) > 0 ||
 		len(rt.revealIDs) > 0 || len(rt.clickLater) > 0 || rt.pressEnded != nil {
 		return false

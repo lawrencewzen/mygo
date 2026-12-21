@@ -987,3 +987,120 @@ func TestRetainLayerAndCacheVersionEmitRegions(t *testing.T) {
 		}
 	}
 }
+
+// TestRetainLayerAccessAllAndSubsequentHit verifies that Tester accessibility
+// queries and automated.AutomationTree see full nodes (and keys) inside a HIT
+// RetainLayer without permanently setting rt.access or disabling subsequent
+// RetainLayer hits.
+func TestRetainLayerAccessAllAndSubsequentHit(t *testing.T) {
+	builds := 0
+	var layerNode *node
+	tt := coreNewTester(func(c *context) {
+		ctx := makeContext(c)
+		el := RetainLayer(ctx, "a11y-pane", LayerSpec{
+			Rev:      1,
+			W:        240,
+			H:        120,
+			OpaqueBG: RGB(255, 255, 255),
+		}, func(c *Context) {
+			builds++
+			Column(c).Fill().Padding(10).Children(func() {
+				Button(c, "Save Changes").Key("save-btn")
+				Text(c, "Status Ready")
+			})
+		})
+		layerNode = el.lookup()
+	}, 240, 120)
+
+	// Frame 1 (run by coreNewTester): MISS builds the retained layer.
+	if builds != 1 {
+		t.Fatalf("frame 1 builds=%d, want 1", builds)
+	}
+	entry := tt.rt.retainedLayers[layerNode.id]
+	if entry == nil || !entry.valid || entry.hit {
+		t.Fatalf("frame 1 expected valid MISS entry, got %+v", entry)
+	}
+
+	// Frame 2: HIT skips buildFn (e.first == nil).
+	tt.Frame()
+	if builds != 1 {
+		t.Fatalf("frame 2 builds=%d, want 1 (HIT)", builds)
+	}
+	if !entry.hit || layerNode.first != nil {
+		t.Fatalf("frame 2 expected HIT with skipped subtree, got hit=%v first=%v", entry.hit, layerNode.first)
+	}
+
+	// Query accessibility while HIT: must see all nodes inside the retained layer
+	// without setting rt.access or calling host.updateAccessibility.
+	all := tt.AccessAll()
+	var sawBtn, sawText bool
+	for _, a := range all {
+		if a.Role == RoleButton && a.Name == "Save Changes" {
+			sawBtn = true
+		}
+		if a.Name == "Status Ready" {
+			sawText = true
+		}
+	}
+	if !sawBtn || !sawText {
+		t.Fatalf("AccessAll on HIT layer missing nodes: sawBtn=%v sawText=%v all=%+v", sawBtn, sawText, all)
+	}
+	if tt.rt.access {
+		t.Fatal("AccessAll must not permanently enable rt.access")
+	}
+	if tt.h.access != nil {
+		t.Fatal("AccessAll must not trigger host.updateAccessibility when rt.access was false")
+	}
+
+	// Repeated access queries on the same live tree must not rebuild again.
+	buildsAfterAccess := builds
+	if _, ok := tt.AccessByRole(RoleButton, "Save Changes"); !ok {
+		t.Fatal("AccessByRole(RoleButton, Save Changes) returned false")
+	}
+	if _, ok := tt.Access("Status Ready"); !ok {
+		t.Fatal("Access(Status Ready) returned false")
+	}
+	if builds != buildsAfterAccess {
+		t.Fatalf("repeated access queries rebuilt unexpectedly: %d -> %d", buildsAfterAccess, builds)
+	}
+
+	// Frame 3: RetainLayer must HIT again.
+	tt.Frame()
+	if builds != buildsAfterAccess {
+		t.Fatalf("frame 3 did not HIT after AccessAll: builds %d -> %d", buildsAfterAccess, builds)
+	}
+	if !entry.hit {
+		t.Fatal("frame 3 expected entry.hit=true")
+	}
+
+	// Verify automated.AutomationTree also sees full nodes and keys on a HIT layer.
+	tree, keys := automated{&windowHost{rt: tt.rt}}.AutomationTree()
+	var sawAutoBtn, sawAutoText, sawKey bool
+	for _, n := range tree.Nodes {
+		if n.Role == platform.RoleButton && n.Label == "Save Changes" {
+			sawAutoBtn = true
+			if keys[n.ID] == "save-btn" {
+				sawKey = true
+			}
+		}
+		if n.Label == "Status Ready" {
+			sawAutoText = true
+		}
+	}
+	if !sawAutoBtn || !sawAutoText || !sawKey {
+		t.Fatalf("AutomationTree on HIT layer incomplete: btn=%v text=%v key=%v", sawAutoBtn, sawAutoText, sawKey)
+	}
+	if tt.rt.access {
+		t.Fatal("AutomationTree must not permanently enable rt.access")
+	}
+
+	// Frame 4: RetainLayer must still HIT after AutomationTree.
+	buildsAfterAuto := builds
+	tt.Frame()
+	if builds != buildsAfterAuto {
+		t.Fatalf("frame 4 did not HIT after AutomationTree: builds %d -> %d", buildsAfterAuto, builds)
+	}
+	if !entry.hit {
+		t.Fatal("frame 4 expected entry.hit=true")
+	}
+}

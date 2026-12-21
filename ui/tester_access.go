@@ -166,6 +166,7 @@ func (t *Tester) accessEach(fn func(r Role, n *platform.AccessNode, info func() 
 	// Reading the window's focus would have its next change rebuild the
 	// frame.
 	defer func(read bool) { t.rt.focusRead = read }(t.rt.focusRead)
+	t.rt.ensureRetainedBuilt()
 	tree := t.rt.windowAccess(t.rt.accessTree())
 	// The roles elements were given, by their IDs: several may share a
 	// node's role, as a list box and a list do.

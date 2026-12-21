@@ -21,6 +21,7 @@ type automated struct{ h *windowHost }
 
 func (a automated) AutomationTree() (*platform.AccessTree, map[uint64]any) {
 	rt := a.h.rt
+	rt.ensureRetainedBuilt()
 	keys := map[uint64]any{}
 	var walk func(e *node)
 	walk = func(e *node) {

@@ -613,6 +613,7 @@ type engine struct {
 	// many nodes the last frame's tree had.
 	dropOver    uint64
 	access      bool
+	accessProbe bool
 	accessNodes int
 	blinkStart  time.Time
 	inFrame     bool
