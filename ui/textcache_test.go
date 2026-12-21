@@ -302,20 +302,38 @@ func TestCachedGlyphsFractionalScrollBaselineShiftMatchesUncached(t *testing.T) 
 
 func TestRepaintPartsAndCacheInvalidatedOnEvictFrame(t *testing.T) {
 	var textNode *node
+	var cachedBox *node
+	var ver uint64 = 1
 	tt := coreNewTester(func(c *context) {
-		coreBox(c).Width(200).Height(80).CacheVersion(1).Children(func() {
+		cachedBox = coreBox(c).Width(200).Height(80).CacheVersion(ver).Children(func() {
 			textNode = coreText(c, "cached text").FontSize(14)
 		})
 	}, 220, 100)
+	// Warm a CacheVersion rebuild so any app fonts registered by earlier tests
+	// in the package have already bumped rt.gen and textNode.st.text.gen to steady state.
+	ver = 2
 	tt.Frame()
-	if textNode == nil || textNode.tl == nil {
-		t.Fatal("expected text layout")
+	if textNode == nil || textNode.tl == nil || textNode.st.text == nil || textNode.st.text.glyphs == nil {
+		t.Fatal("expected built cachedGlyphs")
 	}
-	// Verify paintedTextFrame was captured at paint time (prior to EndFrame incrementing Frame).
-	if tt.rt.paintedTextFrame == 0 {
-		t.Fatal("expected non-zero paintedTextFrame after frame")
+	buildFrame := textNode.st.text.glyphs.chunks[0].builtFrame
+	if tt.rt.paintedTextFrame != buildFrame {
+		t.Fatalf("paintedTextFrame at build = %d, want %d", tt.rt.paintedTextFrame, buildFrame)
 	}
-	if tt.rt.text.EvictFrame() > tt.rt.paintedTextFrame {
-		t.Fatal("fresh paint should have paintedTextFrame >= EvictFrame")
+	// Advance to Frame T+30 (< 32) and trigger both a full paint and a CacheVersion rebuild
+	// that hit the cachedGlyphs chunk from Frame T.
+	for tt.rt.text.Frame() < buildFrame+30 {
+		tt.rt.text.EndFrame()
+	}
+	hitFrame := tt.rt.text.Frame()
+	ver = 3 // force CacheVersion layer rebuild while cachedGlyphs chunk from T is still hot
+	tt.Frame()
+	if tt.rt.paintedTextFrame != buildFrame {
+		t.Fatalf("paintedTextFrame after hitting frame %d chunk = %d (must stay %d, not %d)", buildFrame, tt.rt.paintedTextFrame, buildFrame, hitFrame)
+	}
+	if cachedBox != nil && cachedBox.st.effectLayer != nil && cachedBox.st.effectLayer.cache != nil {
+		if got := cachedBox.st.effectLayer.cache.paintedTextFrame; got != buildFrame {
+			t.Fatalf("layerCache.paintedTextFrame = %d (must stay %d, not %d)", got, buildFrame, hitFrame)
+		}
 	}
 }

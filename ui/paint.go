@@ -55,6 +55,11 @@ type Painter struct {
 	// stays where the element is, so the copy's hole tells nothing of how
 	// opaque the page shows.
 	copying bool
+	// minGlyphFrame tracks the oldest text.System frame whose cached glyph UV
+	// coordinates were emitted into this painter's scene (initialized to
+	// rt.text.Frame() and lowered whenever a cachedGlyphs chunk or keptLayer
+	// hits), so EvictFrame() checks cannot miss in-place evictions.
+	minGlyphFrame uint64
 }
 
 // opaqueBox is the box of a background an element painted, and how many
@@ -102,7 +107,7 @@ func (rt *engine) paint(root *node, w, h, scale float32) {
 		// Under all the window paints, as what it drags.
 		under = append(under, opaqueBox{r: Rect{0, 0, w, h}, opaque: true})
 	}
-	rt.painter = Painter{rt: rt, s: s, scale: scale, opacity: 1, clip: Rect{0, 0, w, h}, opaque: opaque, under: under, holes: rt.holes[:0]}
+	rt.painter = Painter{rt: rt, s: s, scale: scale, opacity: 1, clip: Rect{0, 0, w, h}, opaque: opaque, under: under, holes: rt.holes[:0], minGlyphFrame: rt.text.Frame()}
 	p := &rt.painter
 	uses, opened := rt.text.TransientUses(), rt.paths.spill.opened
 	rt.partTransient, rt.paths.spill.inParts = 0, 0
@@ -120,7 +125,7 @@ func (rt *engine) paint(root *node, w, h, scale float32) {
 	rt.under, rt.holes = p.under[:0], p.holes[:0] // kept for the next frame's
 	rt.partsBase = sceneData(s)
 	rt.atlases = atlasGenerations(s)
-	rt.paintedTextFrame = rt.text.Frame()
+	rt.paintedTextFrame = p.minGlyphFrame
 	// Layers of paths drawn on the CPU (pathSpill) outside the parts are
 	// reused as the parts are painted again, as masks of the transient
 	// room are.
@@ -1152,6 +1157,9 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 		if cg != nil {
 			chunk := &cg.chunks[ci]
 			if chunk.built && chunk.builtFrame >= evictFrame && curFrame-chunk.builtFrame < 32 {
+				if chunk.builtFrame < p.minGlyphFrame {
+					p.minGlyphFrame = chunk.builtFrame
+				}
 				for offset := range chunk.lines {
 					li := cStart + offset
 					cl := &chunk.lines[offset]

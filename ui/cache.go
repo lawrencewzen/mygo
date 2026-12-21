@@ -151,6 +151,9 @@ func (kl keptLayer) draw(cv *Canvas, p *Painter, scale float32, w, h int, ox, oy
 		c.atlasGen == atlasGen && p.rt.text.EvictFrame() <= c.paintedTextFrame &&
 		c.theme == th && c.textParams == tp &&
 		(verHit || repaintHit) {
+		if c.paintedTextFrame < p.minGlyphFrame {
+			p.minGlyphFrame = c.paintedTextFrame
+		}
 		return true
 	}
 	last := cv.img.Scene
@@ -159,7 +162,10 @@ func (kl keptLayer) draw(cv *Canvas, p *Painter, scale float32, w, h int, ox, oy
 	savedFull, savedRate := p.rt.repaintFull, p.rt.repaintRate
 	p.rt.animating, p.rt.repainting, p.rt.repaintAt = false, false, time.Time{}
 	p.rt.repaintFull, p.rt.repaintRate = false, 0
-	cv.paint(p, scale, w, h, fn)
+	minGlyphFrame := cv.paint(p, scale, w, h, fn)
+	if minGlyphFrame < p.minGlyphFrame {
+		p.minGlyphFrame = minGlyphFrame
+	}
 	hadAnim := p.rt.animating || p.rt.repainting || !p.rt.repaintAt.IsZero() || p.rt.text.Full()
 	if savedAnim {
 		p.rt.animating = true
@@ -187,7 +193,7 @@ func (kl keptLayer) draw(cv *Canvas, p *Painter, scale float32, w, h int, ox, oy
 	}
 	c.hasVer, c.ver, c.builtFrame, c.paintedFrame = kl.hasVer, kl.ver, p.rt.frame, p.rt.paintFrames
 	c.w, c.h, c.ox, c.oy, c.view, c.scale, c.atlasGen = w, h, ox, oy, view, scale, atlasGen
-	c.paintedTextFrame = p.rt.text.Frame()
+	c.paintedTextFrame = minGlyphFrame
 	c.theme, c.textParams, c.hadAnim, c.painted = th, tp, hadAnim, true
 	return false
 }
