@@ -50,6 +50,7 @@ type Differ struct {
 	pushes              []int
 	corners             ClipCorners
 	versions            []uint64
+	effectImageVersions [][4]uint64
 	mask, color         atlasMark
 	damage              []image.Rectangle
 	clips               []image.Rectangle
@@ -554,6 +555,14 @@ func (d *Differ) same(i int, s *Scene, j int, maskRects, colorRects []image.Rect
 		if int(sa) >= len(d.effects) || int(sb) >= len(s.Effects) || !d.effects[sa].Same(&s.Effects[sb]) {
 			return false
 		}
+		if int(sa) >= len(d.effectImageVersions) {
+			return false
+		}
+		for k, img := range s.Effects[sb].Images {
+			if img != nil && img.Version() != d.effectImageVersions[sa][k] {
+				return false
+			}
+		}
 	}
 	return true
 }
@@ -824,6 +833,20 @@ func (d *Differ) Remember(s *Scene) {
 				fx.Instances = d.words[at+n+w : at+n+w+q : at+n+w+q]
 			}
 			at += n + w + q
+		}
+		if cap(d.effectImageVersions) < len(d.effects) {
+			d.effectImageVersions = make([][4]uint64, len(d.effects))
+		} else {
+			d.effectImageVersions = d.effectImageVersions[:len(d.effects)]
+		}
+		for i := range d.effects {
+			var v [4]uint64
+			for k, img := range d.effects[i].Images {
+				if img != nil {
+					v[k] = img.Version()
+				}
+			}
+			d.effectImageVersions[i] = v
 		}
 		if preCopy > 0 {
 			for i := preCopy; i < len(s.Ops); i++ {

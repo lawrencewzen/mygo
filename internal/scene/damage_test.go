@@ -287,3 +287,52 @@ func TestDamageSubpixelGlyphUsesColorAtlas(t *testing.T) {
 		t.Fatalf("ColorAtlas change failed to damage subpixel glyph: dmg=%v known=%v", dmg, known)
 	}
 }
+
+func TestDamageOfEffectImages(t *testing.T) {
+	fx := &Effect{Name: "textured"}
+	img0 := NewImageRGBA(4, 4, make([]byte, 64))
+	img1 := NewImageRGBA(4, 4, make([]byte, 64))
+	img2 := NewImageRGBA(4, 4, make([]byte, 64))
+	want := image.Rect(10, 20, 50, 60)
+	build := func(a, b *Image) *Scene {
+		return &Scene{
+			Width:   100,
+			Height:  100,
+			Ops:     []Op{{Kind: OpEffect, Rect: Rect{X: 10, Y: 20, W: 40, H: 40}}},
+			Effects: []EffectOp{{Effect: fx, Images: [4]*Image{a, b}}},
+		}
+	}
+
+	d := Differ{Reach: 1}
+	s := build(img0, img1)
+	d.Diff(s)
+	d.Remember(s)
+
+	// Same effect and unchanged images stay clean across frames.
+	s = build(img0, img1)
+	if damage, ok := d.Diff(s); !ok || len(damage) != 0 {
+		t.Fatalf("unchanged effect images: damage %v, %v", damage, ok)
+	}
+	d.Remember(s) // steady frame
+
+	// Mutating Images[1] after a steady frame damages only the effect rect.
+	img1.Changed()
+	s = build(img0, img1)
+	if damage, ok := d.Diff(s); !ok || len(damage) != 1 || !want.In(damage[0]) {
+		t.Fatalf("Images[1] changed after steady frame: damage %v, %v", damage, ok)
+	}
+	d.Remember(s)
+
+	// Replacing Images[0] with a new pointer damages the effect rect.
+	s = build(img2, img1)
+	if damage, ok := d.Diff(s); !ok || len(damage) != 1 || !want.In(damage[0]) {
+		t.Fatalf("Images[0] replaced with new image: damage %v, %v", damage, ok)
+	}
+	d.Remember(s)
+
+	// Replacing Images[0] with nil damages the effect rect.
+	s = build(nil, img1)
+	if damage, ok := d.Diff(s); !ok || len(damage) != 1 || !want.In(damage[0]) {
+		t.Fatalf("Images[0] replaced with nil: damage %v, %v", damage, ok)
+	}
+}
