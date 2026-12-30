@@ -161,6 +161,7 @@ type view struct {
 	fonts                  [4]ui.Font
 	scale                  float32
 	cellW, cellH, baseline int
+	glyphTop, glyphH       int
 	fitW                   int
 	ox, oy                 int
 	cols, rows             int

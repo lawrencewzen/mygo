@@ -3358,3 +3358,124 @@ func TestOnDrop(t *testing.T) {
 		t.Errorf("a drop OnDrop left pasted %q", s)
 	}
 }
+
+func TestCursorGlyphHeightWithLineHeight(t *testing.T) {
+	loadLib(t)
+	if err := ui.RegisterFont(gomono.TTF, "MyGo Test Mono"); err != nil {
+		t.Fatal(err)
+	}
+	th := &Theme{
+		Foreground: ui.Hex("#101010"),
+		Background: ui.Hex("#ffffff"),
+		Cursor:     ui.Hex("#ff0000"),
+		CursorText: ui.Hex("#00ff00"),
+	}
+	term, err := New(Options{
+		Conn:    newPipe(),
+		Font:    Font{Family: "MyGo Test Mono", Size: 14, LineHeight: 1.5},
+		Theme:   th,
+		Cursor:  CursorBlock,
+		NoBlink: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer term.Close()
+
+	term.Feed([]byte("a"))
+	tt := ui.NewTester(func(c *ui.Context) { View(c, term).Fill().AutoFocus() }, 400, 200)
+	tt.SetScale(2)
+	tt.Frame()
+
+	v := term.v
+	if !(v.glyphH > 0 && v.glyphH < v.cellH && v.glyphTop > 0) {
+		t.Fatalf("expected glyph box inset within cellH at LineHeight=1.5, got glyphTop=%d glyphH=%d cellH=%d", v.glyphTop, v.glyphH, v.cellH)
+	}
+
+	atPx := func(x, y int) ui.Color {
+		c := tt.Image().RGBAAt(x, y)
+		return ui.RGB(c.R, c.G, c.B)
+	}
+	near := func(name string, got, want ui.Color) {
+		t.Helper()
+		d := func(a, b uint8) int { return max(int(a)-int(b), int(b)-int(a)) }
+		if d(got.R, want.R) > 2 || d(got.G, want.G) > 2 || d(got.B, want.B) > 2 {
+			t.Errorf("%s is %v, want %v", name, got, want)
+		}
+	}
+
+	// Cursor sits on column 1 (empty cell after "a").
+	cx := v.ox + v.cellW + v.cellW/2
+	near("top leading band stays background", atPx(cx, v.oy), th.Background)
+	near("bottom leading band stays background", atPx(cx, v.oy+v.cellH-1), th.Background)
+	near("top of glyph box is cursor", atPx(cx, v.oy+v.glyphTop), th.Cursor)
+	near("bottom of glyph box is cursor", atPx(cx, v.oy+v.glyphTop+v.glyphH-1), th.Cursor)
+
+	cw, ch := float32(v.cellW)/v.scale, float32(v.cellH)/v.scale
+	ox, oy := float32(v.ox)/v.scale, float32(v.oy)/v.scale
+	blockRect, _, _, isBlock := v.cursorRect(ox, oy, cw, ch)
+	if !isBlock {
+		t.Fatal("expected focused block cursor")
+	}
+
+	// Switching to bar cursor (DECSCUSR 6) preserves vertical bounds (zero jump).
+	term.Feed([]byte("\x1b[6 q"))
+	tt.Frame()
+	barRect, _, _, _ := v.cursorRect(ox, oy, cw, ch)
+	if barRect.Y != blockRect.Y || barRect.H != blockRect.H {
+		t.Errorf("bar cursor vertical bounds (%v, %v) != block (%v, %v)", barRect.Y, barRect.H, blockRect.Y, blockRect.H)
+	}
+
+	// Unfocused hollow block preserves vertical bounds.
+	term.Feed([]byte("\x1b[2 q"))
+	tt.Frame()
+	v.focused = false
+	hollowRect, _, _, isHollowBlock := v.cursorRect(ox, oy, cw, ch)
+	if isHollowBlock {
+		t.Fatal("expected unfocused hollow block cursor")
+	}
+	if hollowRect.Y != blockRect.Y || hollowRect.H != blockRect.H {
+		t.Errorf("hollow cursor vertical bounds (%v, %v) != block (%v, %v)", hollowRect.Y, hollowRect.H, blockRect.Y, blockRect.H)
+	}
+	v.focused = true
+
+	// Over a full-cell box/block character (█), block cursor expands to full cell height
+	// so top/bottom edges do not show un-inverted slivers.
+	term.Feed([]byte("\x1b[1;1H█\x1b[D"))
+	tt.Frame()
+	boxRect, _, _, _ := v.cursorRect(ox, oy, cw, ch)
+	if boxRect.Y != oy || boxRect.H != ch {
+		t.Errorf("box-cell cursor rect (%v, %v), want full cell (%v, %v)", boxRect.Y, boxRect.H, oy, ch)
+	}
+	bx := v.ox + v.cellW/2
+	near("box cell top edge inverted under cursor", atPx(bx, v.oy), th.CursorText)
+	near("box cell bottom edge inverted under cursor", atPx(bx, v.oy+v.cellH-1), th.CursorText)
+
+	// Bar cursor over a box cell stays at glyph height rather than jumping taller.
+	term.Feed([]byte("\x1b[6 q"))
+	tt.Frame()
+	boxBarRect, _, _, _ := v.cursorRect(ox, oy, cw, ch)
+	if boxBarRect.Y != blockRect.Y || boxBarRect.H != blockRect.H {
+		t.Errorf("bar cursor over box cell (%v, %v), want glyph box (%v, %v)", boxBarRect.Y, boxBarRect.H, blockRect.Y, blockRect.H)
+	}
+
+	// Default LineHeight (1.0) with zero LineGap keeps full-cell height unchanged.
+	termDefault, err := New(Options{
+		Conn:    newPipe(),
+		Font:    Font{Family: "MyGo Test Mono", Size: 14},
+		Theme:   th,
+		Cursor:  CursorBlock,
+		NoBlink: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer termDefault.Close()
+	ttDefault := ui.NewTester(func(c *ui.Context) { View(c, termDefault).Fill().AutoFocus() }, 400, 200)
+	ttDefault.SetScale(2)
+	ttDefault.Frame()
+	if termDefault.v.glyphTop != 0 || termDefault.v.glyphH != termDefault.v.cellH {
+		t.Errorf("default LineHeight expected full-cell glyph box, got glyphTop=%d glyphH=%d cellH=%d",
+			termDefault.v.glyphTop, termDefault.v.glyphH, termDefault.v.cellH)
+	}
+}
