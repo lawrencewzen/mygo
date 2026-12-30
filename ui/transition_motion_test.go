@@ -778,3 +778,414 @@ func TestTransitionChildFollowsParentSize(t *testing.T) {
 	xs, _ := grow(&ElementTransition{Height: true, Duration: d}, true)
 	same("child animating height only, left", xs, [5]float32{100, 120, 140, 180, 180})
 }
+
+// An exit ghost starts from where the element showed on screen even when
+// removing the element shifts its parent's origin in the same frame (as in
+// right-aligned, bottom-aligned, or shrink-to-fit overlays), continues to
+// move with its parent on later frames, and re-enters in place when built
+// again mid-exit.
+func TestTransitionExitPreservesOriginWhenParentShifts(t *testing.T) {
+	const d = 100 * time.Millisecond
+	fadeOut := ElementTransition{
+		Colors:   true,
+		Duration: d,
+		Ease:     Linear,
+		Exit:     &Motion{Opacity: 0},
+	}
+
+	t.Run("right_aligned_shrink_and_follow_parent", func(t *testing.T) {
+		showActions := true
+		rowW := float32(300)
+		tt, now := clockTester(func(c *context) {
+			coreBox(c).Size(300, 40).Children(func() {
+				coreRow(c).Size(rowW, 40).AlignItems(Center).Children(func() {
+					coreBox(c).Grow(1).Height(1)
+					keep("ctrls", coreRow(c).Key("ctrls")).AlignItems(Center).Gap(2).Shrink(0).Children(func() {
+						if showActions {
+							keep("actions", coreBox(c).Key("actions")).Size(54, 26).Transition(fadeOut)
+						}
+						keep("ov", coreBox(c).Key("ov")).Size(26, 26)
+					})
+				})
+			})
+		}, 300, 40)
+
+		if got := keyed(tt, "actions").x; got != 218 {
+			t.Fatalf("initial actions.x = %v, want 218", got)
+		}
+		if got := keyed(tt, "ov").x; got != 274 {
+			t.Fatalf("initial ov.x = %v, want 274", got)
+		}
+
+		showActions = false
+		tt.Frame()
+		gs := leavingUnder(keyed(tt, "ctrls"))
+		if len(gs) != 1 {
+			t.Fatalf("exit frame: got %d ghosts, want 1", len(gs))
+		}
+		if gs[0].x != 218 {
+			t.Fatalf("exit frame: ghost.x = %v, want 218 (parent shifted to %v)", gs[0].x, keyed(tt, "ctrls").x)
+		}
+
+		rowW = 260
+		*now = now.Add(50 * time.Millisecond)
+		tt.Frame()
+		gs = leavingUnder(keyed(tt, "ctrls"))
+		if len(gs) != 1 {
+			t.Fatalf("50ms mid-exit: got %d ghosts, want 1", len(gs))
+		}
+		if keyed(tt, "ov").x != 234 {
+			t.Fatalf("50ms mid-exit: ov.x = %v, want 234", keyed(tt, "ov").x)
+		}
+		if gs[0].x != 178 {
+			t.Fatalf("50ms mid-exit after parent slide: ghost.x = %v, want 178 (locked 2px left of ov)", gs[0].x)
+		}
+		if gs[0].opacity < 0.45 || gs[0].opacity > 0.55 {
+			t.Fatalf("50ms mid-exit: ghost.opacity = %v, want ~0.5", gs[0].opacity)
+		}
+	})
+
+	t.Run("right_pinned_zero_width_parent", func(t *testing.T) {
+		open := true
+		barTrans := ElementTransition{
+			Colors:   true,
+			Duration: d,
+			Ease:     Linear,
+			Exit:     &Motion{Opacity: 0, Y: -6},
+		}
+		tt, now := clockTester(func(c *context) {
+			coreBox(c).Size(400, 100).Children(func() {
+				keep("layer", coreBox(c).Key("layer")).Absolute().Top(10).Right(20).Children(func() {
+					if open {
+						keep("bar", coreBox(c).Key("bar")).Size(120, 30).Transition(barTrans)
+					}
+				})
+			})
+		}, 400, 100)
+
+		if got := keyed(tt, "bar").x; got != 260 {
+			t.Fatalf("initial bar.x = %v, want 260", got)
+		}
+
+		open = false
+		tt.Frame()
+		gs := leavingUnder(keyed(tt, "layer"))
+		if len(gs) != 1 {
+			t.Fatalf("exit frame: got %d ghosts, want 1", len(gs))
+		}
+		if gs[0].x != 260 || gs[0].y != 10 {
+			t.Fatalf("exit frame: ghost=(%v,%v), want (260,10)", gs[0].x, gs[0].y)
+		}
+
+		*now = now.Add(50 * time.Millisecond)
+		tt.Frame()
+		gs = leavingUnder(keyed(tt, "layer"))
+		if len(gs) != 1 {
+			t.Fatalf("50ms mid-exit: got %d ghosts, want 1", len(gs))
+		}
+		if gs[0].x != 260 || gs[0].y != 7 {
+			t.Fatalf("50ms mid-exit: ghost=(%v,%v), want (260,7)", gs[0].x, gs[0].y)
+		}
+	})
+
+	t.Run("bottom_pinned_ancestor_shrink", func(t *testing.T) {
+		showOuter := true
+		tt, now := clockTester(func(c *context) {
+			coreBox(c).Size(300, 200).Children(func() {
+				coreBox(c).Key("dock").Absolute().Left(0).Right(0).Bottom(0).Children(func() {
+					keep("col", coreColumn(c).Key("col")).Gap(8).Children(func() {
+						if showOuter {
+							keep("outer", coreBox(c).Key("outer")).Size(200, 26).Transition(fadeOut)
+						}
+						keep("card", coreBox(c).Key("card")).Size(200, 60)
+					})
+				})
+			})
+		}, 300, 200)
+
+		if got := keyed(tt, "outer").y; got != 106 {
+			t.Fatalf("initial outer.y = %v, want 106", got)
+		}
+		if got := keyed(tt, "card").y; got != 140 {
+			t.Fatalf("initial card.y = %v, want 140", got)
+		}
+
+		showOuter = false
+		tt.Frame()
+		gs := leavingUnder(keyed(tt, "col"))
+		if len(gs) != 1 {
+			t.Fatalf("exit frame: got %d ghosts, want 1", len(gs))
+		}
+		if gs[0].y != 106 {
+			t.Fatalf("exit frame: ghost.y = %v, want 106 (col shifted to %v)", gs[0].y, keyed(tt, "col").y)
+		}
+
+		*now = now.Add(50 * time.Millisecond)
+		tt.Frame()
+		gs = leavingUnder(keyed(tt, "col"))
+		if len(gs) != 1 || gs[0].y != 106 {
+			t.Fatalf("50ms mid-exit: ghosts=%v, want y=106", gs)
+		}
+	})
+
+	t.Run("scroll_container_exit_follows_scroll", func(t *testing.T) {
+		showItem := true
+		tt, now := clockTester(func(c *context) {
+			keep("scroll", coreScroll(c).Key("scroll")).Size(200, 100).Children(func() {
+				for i := range 10 {
+					if i == 2 {
+						if showItem {
+							keep("item2", coreBox(c).Key("item2")).Size(180, 30).Transition(fadeOut)
+						}
+						continue
+					}
+					coreBox(c).Key(i).Size(180, 30)
+				}
+			})
+		}, 200, 100)
+
+		keyed(tt, "scroll").st.scrollY = 20
+		tt.Frame()
+		if got := keyed(tt, "item2").y; got != 40 {
+			t.Fatalf("initial scrolled item2.y = %v, want 40", got)
+		}
+
+		showItem = false
+		tt.Frame()
+		gs := leavingUnder(keyed(tt, "scroll"))
+		if len(gs) != 1 || gs[0].y != 40 {
+			t.Fatalf("exit frame in scroll: got %d ghosts y=%v, want 1 ghost y=40", len(gs), gs)
+		}
+
+		keyed(tt, "scroll").st.scrollY = 50
+		*now = now.Add(50 * time.Millisecond)
+		tt.Frame()
+		gs = leavingUnder(keyed(tt, "scroll"))
+		if len(gs) != 1 || gs[0].y != 10 {
+			t.Fatalf("after scrolling +30 mid-exit: got %d ghosts, y=%v, want y=10", len(gs), gs[0].y)
+		}
+	})
+
+	t.Run("reenter_while_exiting_under_shifted_parent", func(t *testing.T) {
+		showActions := true
+		tt, now := clockTester(func(c *context) {
+			coreRow(c).Size(300, 40).AlignItems(Center).Children(func() {
+				coreBox(c).Grow(1).Height(1)
+				keep("ctrls", coreRow(c).Key("ctrls")).AlignItems(Center).Gap(2).Shrink(0).Children(func() {
+					if showActions {
+						keep("actions", coreBox(c).Key("actions")).Size(54, 26).Transition(fadeOut)
+					}
+					keep("ov", coreBox(c).Key("ov")).Size(26, 26)
+				})
+			})
+		}, 300, 40)
+
+		showActions = false
+		tt.Frame()
+		*now = now.Add(50 * time.Millisecond)
+		tt.Frame()
+		gs := leavingUnder(keyed(tt, "ctrls"))
+		if len(gs) != 1 || gs[0].x != 218 {
+			t.Fatalf("mid-exit: got %d ghosts, want x=218", len(gs))
+		}
+
+		showActions = true
+		tt.Frame()
+		if e := keyed(tt, "actions"); e.x != 218 {
+			t.Fatalf("re-enter frame: actions.x = %v, want 218 (no horizontal fly-in)", e.x)
+		}
+		*now = now.Add(25 * time.Millisecond)
+		tt.Frame()
+		e := keyed(tt, "actions")
+		if e.x != 218 {
+			t.Fatalf("25ms after re-enter: actions.x = %v, want 218", e.x)
+		}
+		if e.opacity <= 0.5 || e.opacity >= 1.0 {
+			t.Fatalf("25ms after re-enter: actions.opacity = %v, want in (0.5, 1.0)", e.opacity)
+		}
+	})
+
+	t.Run("after_exits_nonzero_origin_immediate_exit", func(t *testing.T) {
+		show := false
+		tr := ElementTransition{
+			Colors:     true,
+			Duration:   d,
+			Ease:       Linear,
+			AfterExits: true,
+			Enter:      &Motion{Opacity: 0},
+			Exit:       &Motion{Opacity: 0},
+		}
+		tt, now := clockTester(func(c *context) {
+			coreBox(c).Size(300, 120).Children(func() {
+				keep("slot", coreBox(c).Key("slot")).Absolute().Left(80).Top(30).Size(100, 40).Children(func() {
+					if show {
+						keep("item", coreBox(c).Key("item")).Size(40, 20).Transition(tr)
+					}
+				})
+			})
+		}, 300, 120)
+
+		show = true
+		tt.Frame()
+		if got := keyed(tt, "item"); got.x != 80 || got.y != 30 {
+			t.Fatalf("released item at (%v,%v), want (80,30)", got.x, got.y)
+		}
+
+		show = false
+		*now = now.Add(16 * time.Millisecond)
+		tt.Frame()
+		gs := leavingUnder(keyed(tt, "slot"))
+		if len(gs) != 1 {
+			t.Fatalf("exit frame after AfterExits release: got %d ghosts, want 1", len(gs))
+		}
+		if gs[0].x != 80 || gs[0].y != 30 {
+			t.Fatalf("exit frame after AfterExits release: ghost=(%v,%v), want (80,30)", gs[0].x, gs[0].y)
+		}
+	})
+
+	t.Run("after_exits_parent_enter_displacement_child_exit", func(t *testing.T) {
+		showParent := false
+		showChild := true
+		parentTr := ElementTransition{
+			Colors:     true,
+			Duration:   d,
+			Ease:       Linear,
+			AfterExits: true,
+			Enter:      &Motion{Opacity: 1, X: 40},
+		}
+		tt, now := clockTester(func(c *context) {
+			coreBox(c).Size(300, 120).Children(func() {
+				coreBox(c).Key("stage").Absolute().Left(60).Top(20).Size(200, 80).Children(func() {
+					if showParent {
+						keep("p", coreBox(c).Key("p")).Size(120, 40).Transition(parentTr).Children(func() {
+							if showChild {
+								keep("ch", coreBox(c).Key("ch")).Size(30, 20).Transition(fadeOut)
+							}
+						})
+					}
+				})
+			})
+		}, 300, 120)
+
+		showParent = true
+		tt.Frame()
+		wantX := keyed(tt, "ch").x
+		if wantX != 100 {
+			t.Fatalf("child on parent AfterExits release: x = %v, want 100 (60 + 40 enter offset)", wantX)
+		}
+
+		showChild = false
+		*now = now.Add(50 * time.Millisecond)
+		tt.Frame()
+		gs := leavingUnder(keyed(tt, "p"))
+		if len(gs) != 1 {
+			t.Fatalf("child exit frame: got %d ghosts, want 1", len(gs))
+		}
+		if gs[0].x != wantX {
+			t.Fatalf("child exit frame: ghost.x = %v, want %v (parent now at %v)", gs[0].x, wantX, keyed(tt, "p").x)
+		}
+	})
+
+	t.Run("reduce_motion_parent_shift_exit", func(t *testing.T) {
+		showActions := true
+		tt, now := clockTester(func(c *context) {
+			coreRow(c).Size(300, 40).AlignItems(Center).Children(func() {
+				coreBox(c).Grow(1).Height(1)
+				keep("ctrls", coreRow(c).Key("ctrls")).AlignItems(Center).Gap(2).Shrink(0).Children(func() {
+					if showActions {
+						keep("actions", coreBox(c).Key("actions")).Size(54, 26).Transition(fadeOut)
+					}
+					keep("ov", coreBox(c).Key("ov")).Size(26, 26)
+				})
+			})
+		}, 300, 40)
+		tt.SetPreferences(Preferences{ReduceMotion: true})
+		tt.Frame()
+
+		showActions = false
+		tt.Frame()
+		gs := leavingUnder(keyed(tt, "ctrls"))
+		if len(gs) != 1 || gs[0].x != 218 {
+			t.Fatalf("ReduceMotion exit frame: ghosts=%v, want 1 ghost at x=218", gs)
+		}
+		*now = now.Add(50 * time.Millisecond)
+		tt.Frame()
+		gs = leavingUnder(keyed(tt, "ctrls"))
+		if len(gs) != 1 || gs[0].x != 218 {
+			t.Fatalf("ReduceMotion 50ms mid-exit: ghosts=%v, want 1 ghost at x=218", gs)
+		}
+	})
+
+	t.Run("transitioning_parent_child_exit", func(t *testing.T) {
+		parentLeft := float32(20)
+		showChild := true
+		parentTr := ElementTransition{Position: true, Duration: d, Ease: Linear}
+		tt, now := clockTester(func(c *context) {
+			coreBox(c).Size(300, 100).Children(func() {
+				keep("p", coreBox(c).Key("p")).Absolute().Left(parentLeft).Top(10).Size(80, 40).Transition(parentTr).Children(func() {
+					if showChild {
+						keep("ch", coreBox(c).Key("ch")).Size(30, 20).Transition(fadeOut)
+					}
+				})
+			})
+		}, 300, 100)
+
+		parentLeft = 100
+		tt.Frame()
+		*now = now.Add(50 * time.Millisecond)
+		tt.Frame()
+		midX := keyed(tt, "ch").x
+		if midX != 60 {
+			t.Fatalf("mid-slide child.x = %v, want 60", midX)
+		}
+
+		showChild = false
+		*now = now.Add(25 * time.Millisecond)
+		tt.Frame()
+		gs := leavingUnder(keyed(tt, "p"))
+		if len(gs) != 1 || gs[0].x != midX {
+			t.Fatalf("child exit while parent slides: got %d ghosts at %v, want x=%v", len(gs), gs, midX)
+		}
+	})
+
+	t.Run("repeated_exit_reenter_exit_cycle", func(t *testing.T) {
+		showActions := true
+		tt, now := clockTester(func(c *context) {
+			coreRow(c).Size(300, 40).AlignItems(Center).Children(func() {
+				coreBox(c).Grow(1).Height(1)
+				keep("ctrls", coreRow(c).Key("ctrls")).AlignItems(Center).Gap(2).Shrink(0).Children(func() {
+					if showActions {
+						keep("actions", coreBox(c).Key("actions")).Size(54, 26).Transition(fadeOut)
+					}
+					keep("ov", coreBox(c).Key("ov")).Size(26, 26)
+				})
+			})
+		}, 300, 40)
+
+		for cycle := range 3 {
+			showActions = false
+			tt.Frame()
+			gs := leavingUnder(keyed(tt, "ctrls"))
+			if len(gs) != 1 || gs[0].x != 218 {
+				t.Fatalf("cycle %d exit: got %d ghosts, want x=218", cycle, len(gs))
+			}
+			*now = now.Add(40 * time.Millisecond)
+			tt.Frame()
+			gs = leavingUnder(keyed(tt, "ctrls"))
+			if len(gs) != 1 || gs[0].x != 218 {
+				t.Fatalf("cycle %d mid-exit: got %d ghosts, want x=218", cycle, len(gs))
+			}
+
+			showActions = true
+			tt.Frame()
+			if got := keyed(tt, "actions").x; got != 218 {
+				t.Fatalf("cycle %d re-enter: actions.x = %v, want 218", cycle, got)
+			}
+			*now = now.Add(20 * time.Millisecond)
+			tt.Frame()
+			if got := keyed(tt, "actions").x; got != 218 {
+				t.Fatalf("cycle %d post-reenter: actions.x = %v, want 218", cycle, got)
+			}
+		}
+	})
+}

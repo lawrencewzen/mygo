@@ -241,9 +241,10 @@ func (c *context) childExit(p *node) (Motion, bool) {
 
 // transitionUse is a call of Transition in the frame being built.
 type transitionUse struct {
-	e *node
-	t ElementTransition
-	r *transition
+	e         *node
+	t         ElementTransition
+	r         *transition
+	reentered bool
 }
 
 // tbox is what a transition moves: an element's place in its parent's
@@ -320,11 +321,14 @@ type transition struct {
 	shadowFrame                           uint64
 	// ghost is the copy of the element going, which moves from gone,
 	// where it showed as it went; opacity and blur are its own, and turn
-	// its transform then.
-	ghost         *node
-	gone          tbox
-	opacity, blur float32
-	turn          Transform
+	// its transform then. parentX and parentY hold its parent's laid-out
+	// window origin from the last frame so origin shifts across frames
+	// never dereference recycled frame-arena nodes.
+	ghost            *node
+	gone             tbox
+	opacity, blur    float32
+	turn             Transform
+	parentX, parentY float32
 	// index is where the element was among its siblings in the frame it
 	// went from, which orders the copies going under one parent.
 	index int
@@ -478,6 +482,21 @@ func (r *transition) follow(next tbox, own uint8) {
 			r.ch[i].shift(float64(d))
 		}
 	}
+}
+
+// shiftOrigin shifts the transition's parent-relative coordinates by the
+// opposite of how far its parent's window origin moved between frames, so a
+// leaving copy starts (and a re-entering element resumes) at the same screen
+// place when its parent shifts on the same frame.
+func (r *transition) shiftOrigin(oldX, oldY, newX, newY float32) {
+	dx, dy := newX-oldX, newY-oldY
+	if dx == 0 && dy == 0 {
+		return
+	}
+	r.shown.x -= dx
+	r.shown.y -= dy
+	r.ch[0].shift(float64(-dx))
+	r.ch[1].shift(float64(-dy))
 }
 
 // rest puts every channel at rest at b.
@@ -642,11 +661,11 @@ func (rt *engine) animateLayout(root *node, w, h float32) {
 		r.fresh = r.laid+1 != rt.frame
 		r.t, r.elem, r.parent, r.built = u.t, e, e.parent.id, rt.frame
 		r.next = tbox{e.x, e.y, e.w, e.h, 1, 1, 0, 0}
-		if g := r.ghost; g != nil {
+		if r.ghost != nil {
 			// Built again as a copy of it was going: it comes back from
 			// where the copy shows, as fast as it went.
+			u.reentered = true
 			r.ghost, r.fresh, r.collapse = nil, false, 0
-			r.head(r.next, moveAll, now)
 		}
 		e.st.trec = r
 		if u.t.Exit != nil || u.t.Fly && u.t.Match != nil {
@@ -678,6 +697,13 @@ func (rt *engine) animateLayout(root *node, w, h float32) {
 			next.h = cur.h
 		}
 		r.next = next
+		if u.reentered {
+			if !resized {
+				nx, ny := laidOutOrigin(e.parent)
+				r.shiftOrigin(r.parentX, r.parentY, nx, ny)
+			}
+			r.head(next, moveAll, now)
+		}
 		// An element appearing in a parent that was there comes in;
 		// whole new parts of the interface, as a page, appear at once.
 		// The overlay layer is the window's, though built only while it
@@ -743,11 +769,15 @@ func (rt *engine) animateLayout(root *node, w, h float32) {
 		}
 		r.target, r.laid = next, rt.frame
 		rt.show(e, r, now)
+		if r.t.Exit != nil {
+			r.parentX, r.parentY = laidOutOrigin(e.parent)
+		}
 	}
 	if rt.matches != nil {
 		rt.matches.claim()
 	}
 	rt.animateExits(root, now, still, resized)
+	released := false
 	for _, u := range holding {
 		e, r := u.e, u.r
 		if e.parent.ghosts {
@@ -773,6 +803,14 @@ func (rt *engine) animateLayout(root *node, w, h float32) {
 			r.enter(e, r.next, still, now)
 		}
 		rt.show(e, r, now)
+		released = true
+	}
+	if released {
+		for _, u := range uses[:n] {
+			if u.r.t.Exit != nil && !u.r.held {
+				u.r.parentX, u.r.parentY = laidOutOrigin(u.e.parent)
+			}
+		}
 	}
 	clear(holding)
 	rt.holding = holding[:0]
@@ -948,6 +986,10 @@ func (rt *engine) animateExits(root *node, now time.Time, still, instant bool) {
 			r.turn = r.ghost.transform
 			// Its own blur, without its transition's.
 			r.blur = float32(math.Sqrt(max(0, float64(e.blur)*float64(e.blur)-float64(r.shown.blur)*float64(r.shown.blur))))
+			if !instant {
+				px, py := laidOutOrigin(p)
+				r.shiftOrigin(r.parentX, r.parentY, px, py)
+			}
 			r.gone, r.collapse = r.shown, 0
 			if !still {
 				r.collapse = collapseAxis(r.t.Exit, p)
@@ -1002,6 +1044,7 @@ func (rt *engine) animateExits(root *node, now time.Time, still, instant bool) {
 			g.blur = addBlur(r.blur, s.blur)
 		}
 		r.shown = s
+		r.parentX, r.parentY = laidOutOrigin(p)
 		rt.animating = true
 	}
 	clear(going)
