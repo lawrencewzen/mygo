@@ -111,6 +111,8 @@ func (v *view) layout(r ui.Rect, scale float32) {
 		v.cellW = max(int(math.Ceil(float64(adv*fk.cellWidth*scale-0.05))), 1)
 		v.cellH = max(int(math.Ceil(float64((m.Ascent+m.Descent+m.LineGap)*fk.lineHeight*scale-0.05))), 1)
 		v.baseline = int(math.Round(float64((float32(v.cellH)-(m.Ascent+m.Descent)*scale)/2 + m.Ascent*scale)))
+		v.glyphH = min(v.cellH, max(int(math.Ceil(float64((m.Ascent+m.Descent)*scale-0.05))), 1))
+		v.glyphTop = (v.cellH - v.glyphH) / 2
 		v.shaped.clear()
 		v.lines = v.lines[:0]
 	}
@@ -934,6 +936,11 @@ func (v *view) cursorRect(ox, oy, cw, ch float32) (r ui.Rect, c, text ui.Color, 
 	if !v.focused && style == vt.CursorBlock {
 		style = vt.CursorBlockHollow
 	}
+	isBlock := style == vt.CursorBlock || style == vt.CursorBlockHollow
+	if v.glyphH > 0 && v.glyphH < v.cellH && (!isBlock || !v.hasBoxAt(cu.Y, x)) {
+		r.Y += float32(v.glyphTop) * px
+		r.H = float32(v.glyphH) * px
+	}
 	switch style {
 	case vt.CursorBar:
 		r.W = max(float32(math.Round(float64(1.5*v.scale))), 1) * px
@@ -952,6 +959,18 @@ func (v *view) cursorRect(ox, oy, cw, ch float32) (r ui.Rect, c, text ui.Color, 
 // character.
 func (v *view) wideAt(y, x int) bool {
 	return y < len(v.lines) && slices.Contains(v.lines[y].wide, int16(x))
+}
+
+func (v *view) hasBoxAt(y, x int) bool {
+	if y < 0 || y >= len(v.lines) {
+		return false
+	}
+	for _, b := range v.lines[y].boxes {
+		if b.x == x {
+			return true
+		}
+	}
+	return false
 }
 
 // drawDeco draws an underline, a strikethrough or an overline.
