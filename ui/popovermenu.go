@@ -1132,8 +1132,8 @@ func (rt *engine) drawnMenuBuilt(e *node, d *drawnMenu, m *Menu) *platform.MenuI
 			d.panel(wrapElement(panel))
 		}
 	}
-	var items func(menu *platform.Menu, width float32)
-	items = func(menu *platform.Menu, width float32) {
+	var items func(parent *node, menu *platform.Menu, width float32)
+	items = func(parent *node, menu *platform.Menu, width float32) {
 		list := menu.Items
 		marks := slices.ContainsFunc(list, func(it *platform.MenuItem) bool {
 			return it.Type == platform.MenuItemCheckbox || it.Type == platform.MenuItemRadio
@@ -1157,8 +1157,10 @@ func (rt *engine) drawnMenuBuilt(e *node, d *drawnMenu, m *Menu) *platform.MenuI
 						w = width
 					}
 					style(panel, w)
-					panel.Margin(-t.Space(1)-1, 0, 0, 0)
-					items(sub, w)
+					topInset := panel.pad[0] + panel.border[0]
+					parentSideInset := max(parent.pad[1]+parent.border[1], parent.pad[3]+parent.border[3])
+					panel.Margin(-topInset, 0, 0, 0).MarginStart(parentSideInset + t.Space(1))
+					items(panel, sub, w)
 				})
 			} else if row.Clicked() {
 				chosen = it
@@ -1173,7 +1175,7 @@ func (rt *engine) drawnMenuBuilt(e *node, d *drawnMenu, m *Menu) *platform.MenuI
 			at, self := d.menu.buttonAnchors()
 			menuGap(panel, at, self, t.Space(1))
 		}
-		items(pm, width)
+		items(panel, pm, width)
 	})
 	if !open {
 		rt.menu.drawn = nil

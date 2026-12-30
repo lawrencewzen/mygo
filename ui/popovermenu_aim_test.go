@@ -185,3 +185,79 @@ func TestPopoverMenuAimsAtSubmenuOnTheLeft(t *testing.T) {
 		t.Fatalf("moving away from the submenu: submenu shows %v, highlighted %q", tt.HasText("Desktop"), menuHighlights(tt))
 	}
 }
+
+func approxEqual(a, b float32) bool {
+	d := a - b
+	return d >= -0.5 && d <= 0.5
+}
+
+// TestPopoverMenuSubmenuClearOfParent checks a submenu does not overlap its
+// parent panel on either side (opening right, flipping left, RTL, or with
+// custom panel padding), keeping a t.Space(1) gap outside the parent's border.
+func TestPopoverMenuSubmenuClearOfParent(t *testing.T) {
+	a := &aimMenuApp{}
+	tt := coreNewTester(a.view, 600, 400)
+	wantGap := tt.rt.theme.Space(1)
+	_, ry := textCenter(t, tt, "Report.pdf")
+
+	// Opening to the right (LTR).
+	openMoveTo(t, tt, 40, ry)
+	box, sub := menuLevelBox(t, tt, 0), menuLevelBox(t, tt, 1)
+	if got := sub.X - (box.X + box.W); !approxEqual(got, wantGap) {
+		t.Fatalf("right submenu gap = %.2f, want %.2f (parent=%+v sub=%+v)", got, wantGap, box, sub)
+	}
+
+	// Flipping to the left near the right edge (LTR).
+	openMoveTo(t, tt, 570, ry)
+	box, sub = menuLevelBox(t, tt, 0), menuLevelBox(t, tt, 1)
+	if got := box.X - (sub.X + sub.W); !approxEqual(got, wantGap) {
+		t.Fatalf("left-flipped submenu gap = %.2f, want %.2f (parent=%+v sub=%+v)", got, wantGap, box, sub)
+	}
+
+	// RTL: opens to the left by default, and flips right near the left edge.
+	ttRTL := coreNewTester(a.view, 600, 400)
+	ttRTL.SetDirection(RightToLeft)
+	_, ry = textCenter(t, ttRTL, "Report.pdf")
+	openMoveTo(t, ttRTL, 560, ry)
+	box, sub = menuLevelBox(t, ttRTL, 0), menuLevelBox(t, ttRTL, 1)
+	if got := box.X - (sub.X + sub.W); !approxEqual(got, wantGap) {
+		t.Fatalf("RTL left submenu gap = %.2f, want %.2f (parent=%+v sub=%+v)", got, wantGap, box, sub)
+	}
+
+	openMoveTo(t, ttRTL, 30, ry)
+	box, sub = menuLevelBox(t, ttRTL, 0), menuLevelBox(t, ttRTL, 1)
+	if got := sub.X - (box.X + box.W); !approxEqual(got, wantGap) {
+		t.Fatalf("RTL right-flipped submenu gap = %.2f, want %.2f (parent=%+v sub=%+v)", got, wantGap, box, sub)
+	}
+
+	// Custom panel padding and nested L3 submenu still clear their parent panels.
+	ttCustom := coreNewTester(func(c *context) {
+		coreColumn(c).Fill().Padding(20).Children(func() {
+			corePopoverMenuButton(c, "Actions", func(m *Menu) {
+				m.Submenu("L1", func(m *Menu) {
+					m.Submenu("L2", func(m *Menu) {
+						m.Item("Leaf")
+					})
+				})
+			}, PopoverMenuButtonOptions{
+				Panel: func(panel Element) {
+					panel.Padding(6, 10)
+				},
+			})
+		})
+	}, 800, 400)
+	ttCustom.Click("Actions")
+	ttCustom.Key(0, KeyDown)
+	ttCustom.Key(0, KeyRight)
+	ttCustom.Key(0, KeyRight)
+	if !ttCustom.HasText("Leaf") {
+		t.Fatalf("nested L3 submenu did not open: %q", ttCustom.Texts())
+	}
+	l0, l1, l2 := menuLevelBox(t, ttCustom, 0), menuLevelBox(t, ttCustom, 1), menuLevelBox(t, ttCustom, 2)
+	if got := l1.X - (l0.X + l0.W); !approxEqual(got, wantGap) {
+		t.Fatalf("custom-padded L1->L2 gap = %.2f, want %.2f (l0=%+v l1=%+v)", got, wantGap, l0, l1)
+	}
+	if got := l2.X - (l1.X + l1.W); !approxEqual(got, wantGap) {
+		t.Fatalf("custom-padded L2->L3 gap = %.2f, want %.2f (l1=%+v l2=%+v)", got, wantGap, l1, l2)
+	}
+}
