@@ -2,6 +2,7 @@ package ui
 
 import (
 	"math"
+	"slices"
 	"time"
 )
 
@@ -556,7 +557,7 @@ func (rt *engine) scrollTrackpadVertical(s *state, dx, dy float32, phase, moment
 		s.tp.impactFired = false
 		s.tp.impactDir = 0
 		s.tp.velY = 0
-		if s.over[1] != 0 && !s.tp.active {
+		if s.over[1] != 0 && !s.tp.active && !slices.Contains(rt.bouncing, s.id) {
 			rt.startDesktopBounce(s, 0, desktopBounceImpactMaxPx)
 			return true
 		}
