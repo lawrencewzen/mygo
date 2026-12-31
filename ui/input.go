@@ -672,8 +672,8 @@ func (rt *engine) dragRegionAt(x, y float32) bool {
 		case s == nil:
 		case s.flags&flagScrollY != 0 && s.contentH > float64(s.h), s.flags&flagScrollX != 0 && s.contentW > float64(s.w):
 			return false
-		case !drag && s.flags&interactive != 0:
-			if s.flags&flagDragWindow == 0 || s.flags&(interactive&^flagDragWindow) != 0 {
+		case !drag && (s.flags&interactive != 0 || s.focusTo != 0):
+			if s.flags&flagDragWindow == 0 || s.flags&(interactive&^flagDragWindow) != 0 || s.focusTo != 0 {
 				return false
 			}
 			drag = true
@@ -699,6 +699,7 @@ func (rt *engine) pointerDown(x, y float32, button int, mods Modifiers, clicks i
 		return
 	}
 	var target, focus *state
+	sawInput := false
 	for _, id := range chain {
 		s := rt.states[id]
 		if s == nil {
@@ -709,6 +710,22 @@ func (rt *engine) pointerDown(x, y float32, button int, mods Modifiers, clicks i
 		}
 		if focus == nil && s.flags&(flagFocusable|flagEditable|flagSelectable) != 0 && s.flags&flagDisabled == 0 {
 			focus = s
+		}
+		if button == 0 && !sawInput && s.focusTo != 0 {
+			if target == nil {
+				target = s
+			}
+			if focus == nil && target == s && s.flags&flagDisabled == 0 {
+				if ft := rt.states[s.focusTo]; ft != nil &&
+					ft.flags&(flagFocusable|flagEditable|flagSelectable) != 0 &&
+					ft.flags&flagDisabled == 0 &&
+					!ft.invisible && !ft.ignoreInput {
+					focus = ft
+				}
+			}
+		}
+		if s.input != nil {
+			sawInput = true
 		}
 	}
 	keep := slices.ContainsFunc(chain, func(id uint64) bool {
@@ -754,7 +771,7 @@ func (rt *engine) pointerDown(x, y float32, button int, mods Modifiers, clicks i
 		rt.openMenuButton(target, false)
 		return
 	}
-	if button == 0 && target.flags&flagDragWindow != 0 && target.flags&(interactive&^flagDragWindow) == 0 {
+	if button == 0 && target.flags&flagDragWindow != 0 && target.flags&(interactive&^flagDragWindow) == 0 && target.focusTo == 0 {
 		switch {
 		case clicks == 2 && target.handleDoubleClick:
 			target.doubleClicks++
@@ -2126,6 +2143,30 @@ func (e *node) AutoFocus() *node {
 	if e.hasState() && e.st.born == e.c.rt.frame {
 		e.Focus()
 	}
+	return e
+}
+
+// FocusTarget forwards primary pointer presses on e (outside interactive
+// descendants), as well as Focus, AutoFocus, and Focused calls, to target.
+// Use it on a field shell around a text input so clicking padding or static
+// icons focuses the input synchronously on pointer down without disturbing
+// interactive child controls or interrupting active IME composition.
+func (e *node) FocusTarget(target *node) *node {
+	if e == nil {
+		return nil
+	}
+	for step := 0; target != nil && target.focusTo != nil; step++ {
+		if target == e || step >= 8 {
+			target = nil
+			break
+		}
+		target = target.focusTo
+	}
+	if target == e {
+		e.focusTo = nil
+		return e
+	}
+	e.focusTo = target
 	return e
 }
 

@@ -358,7 +358,7 @@ func shapedWithLanguage(t *testing.T, text []rune, lang string, width float32) [
 			count = max(ct.suggestLineBreak(typesetter, start, float64(width)+1.0/1024), 1)
 		}
 		line := ct.typesetterCreateLine(typesetter, cfRange{start, count})
-		out = append(out, cloneLine(e.line(line, index, n, false)))
+		out = append(out, cloneLine(e.line(line, text, index, n, false)))
 		ct.release(line)
 		start += count
 	}
@@ -529,7 +529,7 @@ func TestCoreTextWrapFuzz(t *testing.T) {
 			}
 			wrapped++
 			e.u16, e.index = appendUTF16(e.u16[:0], e.index[:0], text)
-			want := e.typesetLines(typesetter, len(e.u16), width, nil, false, false, e.index, style.Italic)
+			want := e.typesetLines(typesetter, text, len(e.u16), width, nil, false, false, e.index, style.Italic)
 			if !sameLines(got, want) {
 				report(t, text, style, width, got, want)
 				return
@@ -561,4 +561,124 @@ func report(t *testing.T, text []rune, style Style, width float32, got, want []s
 		}
 	}
 	t.Fatalf("in %+v at %v, %d lines, Core Text's %d", style, width, len(got), len(want))
+}
+
+func TestCoreTextCrossRunCJKPunctuationAdvance(t *testing.T) {
+	e, err := newCoreText()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := Style{Family: "system-ui", Size: 14, Weight: 400}
+
+	baseline := e.shape([]rune("与 SynString /"), base, []Span{
+		{End: 2},
+		{End: 11, Family: "SF Mono, Menlo, monospace", Size: 12.39},
+		{End: 13},
+	}, 0, false, false)
+	if len(baseline) != 1 || len(baseline[0].runs) < 3 {
+		t.Fatalf("unexpected baseline runs: %+v", baseline)
+	}
+	var wantCodeAdv float32
+	for _, r := range baseline[0].runs {
+		if math.Abs(float64(r.font.Size-12.39)) < 0.05 && len(r.glyphs) > 0 {
+			wantCodeAdv = r.glyphs[0].Advance
+			break
+		}
+	}
+	if wantCodeAdv == 0 {
+		t.Fatalf("could not locate 12.39px code run in baseline")
+	}
+
+	cases := []struct {
+		name  string
+		text  string
+		spans []Span
+	}{
+		{
+			name: "dunhao-code-space-han",
+			text: "与、SynString 收敛",
+			spans: []Span{
+				{End: 2},
+				{End: 11, Family: "SF Mono, Menlo, monospace", Size: 12.39},
+				{End: 14},
+			},
+		},
+		{
+			name: "comma-code-han",
+			text: "与，SynString收敛",
+			spans: []Span{
+				{End: 2},
+				{End: 11, Family: "SF Mono, Menlo, monospace", Size: 12.39},
+				{End: 13},
+			},
+		},
+		{
+			name: "rparen-code-han",
+			text: "将）SynString好",
+			spans: []Span{
+				{End: 2},
+				{End: 11, Family: "SF Mono, Menlo, monospace", Size: 12.39},
+				{End: 12},
+			},
+		},
+		{
+			name: "two-dunhao-codes",
+			text: "、SynFunc、SynString 收敛",
+			spans: []Span{
+				{End: 1},
+				{End: 8, Family: "SF Mono, Menlo, monospace", Size: 12.39},
+				{End: 9},
+				{End: 18, Family: "SF Mono, Menlo, monospace", Size: 12.39},
+				{End: 21},
+			},
+		},
+		{
+			name: "dunhao-code-tracking-preserved",
+			text: "与、SynString 收敛",
+			spans: []Span{
+				{End: 2, LetterSpacing: 2},
+				{End: 11, Family: "SF Mono, Menlo, monospace", Size: 12.39},
+				{End: 14},
+			},
+		},
+		{
+			name: "two-intervening-runs-after-dunhao",
+			text: "与、abCD 收敛",
+			spans: []Span{
+				{End: 2},
+				{End: 4, Family: "SF Mono, Menlo, monospace", Size: 12.39},
+				{End: 6, Family: "Helvetica Neue", Size: 14},
+				{End: 9},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := e.shape([]rune(tc.text), base, tc.spans, 0, false, false)
+			if len(lines) != 1 {
+				t.Fatalf("got %d lines, want 1", len(lines))
+			}
+			var prevEnd float32
+			for ri, run := range lines[0].runs {
+				for gi, g := range run.glyphs {
+					if g.X < prevEnd-0.02 {
+						t.Errorf("run %d glyph %d overlaps previous: X=%.3f prevEnd=%.3f", ri, gi, g.X, prevEnd)
+					}
+					prevEnd = g.X + g.Advance
+					if math.Abs(float64(run.font.Size-12.39)) < 0.05 {
+						if math.Abs(float64(g.Advance-wantCodeAdv)) > 0.05 {
+							t.Errorf("run %d glyph %d advance=%.3f, want %.3f", ri, gi, g.Advance, wantCodeAdv)
+						}
+					}
+				}
+			}
+			if tc.name == "dunhao-code-space-han" {
+				dunhaoAdv := lines[0].runs[0].glyphs[1].Advance
+				if dunhaoAdv < 12.0 {
+					t.Errorf("expected dunhao trailing advance restored (>12), got %.3f", dunhaoAdv)
+				}
+			}
+		})
+	}
 }

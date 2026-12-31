@@ -177,6 +177,17 @@ func Stream(c *ui.Context, src string, o *Options) ui.Element {
 	return build(c, src, o, true)
 }
 
+// RevealFade returns the active markdown view's per-offset fade functions and
+// transient flag while building a custom Options.Block callback. Outside a
+// markdown build, all return values are zero.
+func RevealFade(c *ui.Context) (at func(src int) float32, over func(src, end int) (float32, bool), transient bool) {
+	st := outerView(c)
+	if st == nil {
+		return nil, nil, false
+	}
+	return st.fade, st.fadeRange, st.transient
+}
+
 // Revealed reports whether el, a view View or Stream returned this frame,
 // shows all of its source, done fading in. A chat shows a reply's time
 // and actions once its reply is complete and Revealed, not as its last

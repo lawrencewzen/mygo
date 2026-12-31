@@ -131,6 +131,7 @@ var ct struct {
 	dataGetLength         func(data uintptr) int
 	dataGetBytePtr        func(data uintptr) *byte
 	fontGetBoundingRects  func(font uintptr, orientation uint32, glyphs *uint16, rects *cgRect, n int) cgRect
+	fontGetAdvances       func(font uintptr, orientation uint32, glyphs *uint16, advances *cgSize, n int) float64
 	fontDrawGlyphs        func(font uintptr, glyphs *uint16, positions *cgPoint, n int, context uintptr)
 	paragraphStyleCreate  func(settings *ctParagraphStyleSetting, n int) uintptr
 	typesetterCreate      func(str uintptr) uintptr
@@ -263,6 +264,7 @@ func loadCoreText() error {
 	bind(text, &ct.fontGetMatrix, "CTFontGetMatrix")
 	bind(text, &ct.fontGetSymbolicTraits, "CTFontGetSymbolicTraits")
 	bind(text, &ct.fontGetBoundingRects, "CTFontGetBoundingRectsForGlyphs")
+	bind(text, &ct.fontGetAdvances, "CTFontGetAdvancesForGlyphs")
 	bind(text, &ct.fontDrawGlyphs, "CTFontDrawGlyphs")
 	bind(text, &ct.paragraphStyleCreate, "CTParagraphStyleCreate")
 	bind(text, &ct.suggestLineBreak, "CTTypesetterSuggestLineBreak")
@@ -1051,7 +1053,7 @@ func (e *coreText) shapeText(text []rune, style Style, spans []Span, width float
 			breaks = e.breaks
 		}
 	}
-	return e.typesetLines(typesetter, n, width, breaks, wholeWords, keepWords, index, style.Italic)
+	return e.typesetLines(typesetter, text, n, width, breaks, wholeWords, keepWords, index, style.Italic)
 }
 
 // typesetLines has Core Text break a typesetter's text of n UTF-16 units into
@@ -1059,7 +1061,7 @@ func (e *coreText) shapeText(text []rune, style Style, spans []Span, width float
 // of breaks, when given, the line goes back to the last of them in it when
 // keepWords (keepWordsWhole), or carries on to the next of them when
 // wholeWords and there is none to go back to.
-func (e *coreText) typesetLines(typesetter uintptr, n int, width float32, breaks []bool, wholeWords, keepWords bool, index []int, italic bool) []shapedLine {
+func (e *coreText) typesetLines(typesetter uintptr, text []rune, n int, width float32, breaks []bool, wholeWords, keepWords bool, index []int, italic bool) []shapedLine {
 	var lines []shapedLine
 	mark := len(e.shapeScratch.lines)
 	for start := 0; start < n; {
@@ -1092,7 +1094,7 @@ func (e *coreText) typesetLines(typesetter uintptr, n int, width float32, breaks
 		if line == 0 {
 			break
 		}
-		lines = e.addLine(mark, e.line(line, index, n, italic))
+		lines = e.addLine(mark, e.line(line, text, index, n, italic))
 		ct.release(line)
 		start += count
 	}
@@ -1248,20 +1250,47 @@ func (e *coreText) tabStyle(rtl bool, interval float32) uintptr {
 	return p
 }
 
+type ctRunMeta struct {
+	font     uintptr
+	tracking float32
+	isObject bool
+}
+
 // line reads the runs of a line of a text that italic says is italic, or
 // whose runs styleSpans marked as such.
-func (e *coreText) line(line uintptr, index []int, n int, italic bool) shapedLine {
+func (e *coreText) line(line uintptr, text []rune, index []int, n int, italic bool) shapedLine {
 	at := func(i int) int { return index[max(0, min(i, n))] }
 	r := ct.lineGetStringRange(line)
 	sl := shapedLine{start: at(r.location), end: at(r.location + r.length)}
 	runs := ct.lineGetGlyphRuns(line)
+	runCount := ct.arrayGetCount(runs)
 	mark := len(e.shapeScratch.runs)
-	for i := range ct.arrayGetCount(runs) {
+	var metaBuf [16]ctRunMeta
+	var metas []ctRunMeta
+	collectMeta := runCount >= 3 && len(text) > 0 && ct.fontGetAdvances != nil
+	if collectMeta {
+		metas = metaBuf[:0]
+	}
+	for i := range runCount {
 		run := ct.arrayGetValueAtIndex(runs, i)
 		rr := ct.runGetStringRange(run)
 		attrs := ct.runGetAttributes(run)
-		f := e.runFont(ct.dictionaryGetValue(attrs, ct.fontAttributeName), italic || ct.dictionaryGetValue(attrs, e.italic) != 0)
+		ctFont := ct.dictionaryGetValue(attrs, ct.fontAttributeName)
+		f := e.runFont(ctFont, italic || ct.dictionaryGetValue(attrs, e.italic) != 0)
 		sr := shapedRun{font: f, start: at(rr.location), end: at(rr.location + rr.length)}
+		if collectMeta {
+			var trk float32
+			if ct.trackingName != 0 {
+				if num := ct.dictionaryGetValue(attrs, ct.trackingName); num != 0 {
+					var v float64
+					if ct.numberGetValue(num, cfNumberFloat64Type, unsafe.Pointer(&v)) {
+						trk = float32(v)
+					}
+				}
+			}
+			isObj := runDelegates.attribute != 0 && ct.dictionaryGetValue(attrs, runDelegates.attribute) != 0
+			metas = append(metas, ctRunMeta{font: ctFont, tracking: trk, isObject: isObj})
+		}
 		if count := ct.runGetGlyphCount(run); count > 0 {
 			e.runIDs = slices.Grow(e.runIDs[:0], count)[:count]
 			e.runPoints = slices.Grow(e.runPoints[:0], count)[:count]
@@ -1286,8 +1315,75 @@ func (e *coreText) line(line uintptr, index []int, n int, italic bool) shapedLin
 		}
 		sl.runs = e.addRun(mark, sr)
 	}
+	if collectMeta {
+		fixCrossRunPunctuationAdvance(sl.runs, metas, text)
+	}
 	penAdvances(sl.runs)
 	return sl
+}
+
+func ctGlyphAdvance(font uintptr, gid uint16) float32 {
+	var adv cgSize
+	ct.fontGetAdvances(font, 0, &gid, &adv, 1)
+	return float32(adv.w)
+}
+
+func isCJKTrailingPunct(r rune) bool {
+	switch r {
+	case '、', '。', '，', '．', '；', '：', '！', '？',
+		'）', '】', '》', '〉', '」', '』', '〕', '｝', '］':
+		return true
+	}
+	return false
+}
+
+// fixCrossRunPunctuationAdvance works around a macOS Core Text bug where
+// trailing CJK punctuation in the system UI font (.PingFangUITextSC) keeps its
+// half-width advance when followed by a different font run, and Core Text
+// applies the punctuation's deferred trailing spacing (0.25em–0.5em) to the
+// last glyph of that intervening run instead. Moving that surplus back to the
+// punctuation run restores both the punctuation's trailing space and the
+// intervening run's true glyph advance without changing total line width.
+func fixCrossRunPunctuationAdvance(runs []shapedRun, metas []ctRunMeta, text []rune) {
+	punctRun := -1
+	for i := range runs {
+		gs := runs[i].glyphs
+		if len(gs) == 0 || metas[i].isObject || metas[i].font == 0 || runs[i].font == nil || gs[0].RTL {
+			punctRun = -1
+			continue
+		}
+		if punctRun >= 0 {
+			if metas[i].font == metas[punctRun].font {
+				punctRun = -1
+			} else if i+1 < len(runs) && metas[i].font != metas[i+1].font &&
+				len(runs[i+1].glyphs) > 0 && !runs[i+1].glyphs[0].RTL {
+				last := &gs[len(gs)-1]
+				nominal := ctGlyphAdvance(metas[i].font, uint16(last.ID)) + metas[i].tracking
+				surplus := last.Advance - nominal
+				if surplus > 0.15*runs[i].font.Size && surplus < 0.85*runs[i].font.Size {
+					room := runs[i+1].glyphs[0].X - (last.X + nominal)
+					shift := min(surplus, max(float32(0), room))
+					last.Advance = nominal
+					if shift > 1e-3 {
+						pLast := &runs[punctRun].glyphs[len(runs[punctRun].glyphs)-1]
+						pLast.Advance += shift
+						for k := punctRun + 1; k <= i; k++ {
+							for j := range runs[k].glyphs {
+								runs[k].glyphs[j].X += shift
+							}
+						}
+					}
+					punctRun = -1
+				}
+			}
+		}
+		last := gs[len(gs)-1]
+		if last.Cluster >= 0 && last.Cluster < len(text) && isCJKTrailingPunct(text[last.Cluster]) {
+			if ctGlyphAdvance(metas[i].font, uint16(last.ID)) < 0.75*runs[i].font.Size {
+				punctRun = i
+			}
+		}
+	}
 }
 
 // penAdvances gives the room Core Text leaves between letters by their
