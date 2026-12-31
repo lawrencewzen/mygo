@@ -118,7 +118,7 @@ func (e *coreText) wrapKept(kept *keptTypesetter, text []rune, style Style, widt
 				return nil
 			}
 			e.index = runeIndex(e.index, n)
-			lines = e.addLine(mark, e.line(line, e.index, n, style.Italic))
+			lines = e.addLine(mark, e.line(line, text, e.index, n, style.Italic))
 			ct.release(line)
 			start += count
 			continue
@@ -137,7 +137,7 @@ func (e *coreText) wrapKept(kept *keptTypesetter, text []rune, style Style, widt
 	f.lines++
 	if f.checked < wrapCheckedFirst || f.lines%wrapCheckedEvery == 0 {
 		e.index = runeIndex(e.index, n)
-		shaped := e.typesetLines(kept.typesetter, n, width, nil, false, false, e.index, style.Italic)
+		shaped := e.typesetLines(kept.typesetter, text, n, width, nil, false, false, e.index, style.Italic)
 		if !sameLines(lines, shaped) {
 			f.disagreed = true
 			return shaped
