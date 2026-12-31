@@ -1696,10 +1696,19 @@ func (rt *engine) prune() {
 			}
 		}
 	}
+	prevFocused := rt.focused
 	rt.restoreFocus()
-	// The focus does not stay in a page kept out of sight.
-	if s := rt.states[rt.focused]; s != nil && (s.seen != rt.frame || s.pass != rt.pass) {
-		rt.focused = 0
+	// The focus does not stay in an element that went away or stays hidden
+	// in a kept-alive page.
+	if rt.focused != 0 {
+		if s := rt.states[rt.focused]; s == nil || s.seen != rt.frame || s.pass != rt.pass {
+			rt.focused = 0
+		}
+	}
+	if rt.focused != prevFocused {
+		rt.dirtyRetainedLayer(prevFocused)
+		rt.dirtyRetainedLayer(rt.focused)
+		rt.animating = true
 	}
 	clear(rt.prevBuilt)
 	rt.prevBuilt = append(rt.prevBuilt[:0], rt.built...)
@@ -2144,6 +2153,19 @@ func (rt *engine) commitElement(e *node, clip Rect, hidden bool) {
 	s.activeDescendant = 0
 	if d := e.activeDescendant; d != nil {
 		s.activeDescendant = d.id
+	}
+	s.focusTo = 0
+	if ft := e.focusTo; ft != nil {
+		for step := 0; ft != nil && ft.focusTo != nil; step++ {
+			if ft == e || step >= 8 {
+				ft = nil
+				break
+			}
+			ft = ft.focusTo
+		}
+		if ft != nil && ft != e {
+			s.focusTo = ft.id
+		}
 	}
 	s.cursor, s.tip = e.cursor, e.tip
 	s.webView = e.webView
