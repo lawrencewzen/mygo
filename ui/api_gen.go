@@ -5401,6 +5401,21 @@ func (_handle Element) FocusRingOffset(d float32) Element {
 	return wrapElement(_node.FocusRingOffset(d))
 }
 
+// FocusTarget forwards primary pointer presses on e (outside interactive
+// descendants), as well as Focus, AutoFocus, and Focused calls, to target.
+// Use it on a field shell around a text input so clicking padding or static
+// icons focuses the input synchronously on pointer down without disturbing
+// interactive child controls or interrupting active IME composition.
+func (_handle Element) FocusTarget(target Element) Element {
+	_node := _handle.node()
+	if _node == nil {
+		return Element{}
+	}
+	_ctx := _node.c
+	_ = _ctx
+	return wrapElement(_node.FocusTarget(target.nodeFor(_ctx.rt)))
+}
+
 // FocusVisible reports whether the element has the keyboard focus and
 // should show it, because it came from the keyboard.
 func (_handle Element) FocusVisible() bool {

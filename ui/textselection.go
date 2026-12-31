@@ -42,13 +42,13 @@ func (e *node) prepareSelectable() {
 		return
 	}
 	scope := uint64(0)
-	if e.flags&(flagClickable|flagFocusable|flagUnselectable) == 0 && e.inputFn == nil {
+	if e.flags&(flagClickable|flagFocusable|flagUnselectable) == 0 && e.inputFn == nil && e.focusTo == nil {
 		for p := e.parent; p != nil; p = p.parent {
 			if p.kind == kindBox && p.flags&flagSelectable != 0 {
 				scope = p.id
 				break
 			}
-			if p.flags&(flagClickable|flagFocusable|flagEditable|flagUnselectable) != 0 || p.inputFn != nil {
+			if p.flags&(flagClickable|flagFocusable|flagEditable|flagUnselectable) != 0 || p.inputFn != nil || p.focusTo != nil {
 				break // a control owns its text
 			}
 		}
