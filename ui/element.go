@@ -432,6 +432,8 @@ type node struct {
 	depth      int
 	// track is the ScrollState of a scroll container (TrackScroll).
 	track *ScrollState
+	// overscrollMode configures trackpad overscroll behavior (Overscroll).
+	overscrollMode OverscrollMode
 	// cols and rows are the tracks of a grid.
 	cols, rows []Track
 

@@ -741,6 +741,9 @@ func (rt *engine) startBounce(s *state, vx, vy float32) {
 			return
 		}
 	}
+	if len(rt.bouncing) == 0 {
+		rt.bounceAt = rt.now()
+	}
 	rt.bouncing = append(rt.bouncing, s.id)
 	rt.requestFrame()
 	rt.animating = true // called building a frame, as well
@@ -761,13 +764,21 @@ func (rt *engine) catchBounces() {
 }
 
 // bounceStep moves what springs back on by dt seconds: critically damped,
-// from where it shows at its speed.
-func (rt *engine) bounceStep(dt float32) {
+// from where it shows at its speed. When fast is true, desktop vertical
+// bounces ride the scroll-only repaint loop instead of forcing full builds.
+func (rt *engine) bounceStep(dt float32, fast bool) {
 	kept := rt.bouncing[:0]
+	needBuild := false
+	now := rt.now()
 	for _, id := range rt.bouncing {
 		s := rt.states[id]
 		if s == nil {
 			continue
+		}
+		desktop := s.overscrollMode != OverscrollNone && overscrollKind == overscrollNone
+		w := float32(springOmega)
+		if desktop {
+			w = desktopOverscrollOmega
 		}
 		rest := s.refreshHold()
 		going := false
@@ -781,24 +792,33 @@ func (rt *engine) bounceStep(dt float32) {
 			if x == 0 && v == 0 {
 				continue
 			}
-			const w = springOmega
 			b := v + w*x
 			e := float32(math.Exp(float64(-w * dt)))
 			nx := (x + b*dt) * e
 			nv := (b - w*(x+b*dt)) * e
-			if abs32(nx) < 0.1 && abs32(nv) < 5 {
+			if abs32(nx) < 0.08 && abs32(nv) < 6 {
 				s.over[axis], s.overV[axis] = to, 0
 				continue
 			}
 			s.over[axis], s.overV[axis] = nx+to, nv
 			going = true
 		}
+		if s.track != nil {
+			s.track.OverY = s.contentOver()
+		}
+		if desktop {
+			s.barFade.Wake(now)
+			rt.noteScrolled(id)
+		}
 		if going {
 			kept = append(kept, id)
+			if !desktop {
+				needBuild = true
+			}
 		}
 	}
 	rt.bouncing = kept
-	if len(kept) > 0 {
+	if needBuild {
 		rt.animating = true
 	}
 }
@@ -820,14 +840,6 @@ func (rt *engine) touchStep(now time.Time) {
 			} else {
 				rt.animating = true
 			}
-		}
-	}
-	dt := float32(now.Sub(rt.bounceAt).Seconds())
-	rt.bounceAt = now
-	if len(rt.bouncing) > 0 {
-		rt.animating = true
-		if dt > 0 {
-			rt.bounceStep(min(dt, 0.05))
 		}
 	}
 	if !rt.barsFadeAt.IsZero() && now.Before(rt.barsFadeAt) {

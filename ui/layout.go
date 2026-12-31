@@ -145,10 +145,15 @@ func place(e *node, x, y float32) {
 		// keep the offset within it.
 		e.adoptScroll()
 		s := e.st
+		s.overscrollMode = e.overscrollMode
 		mx, my := e.maxScroll()
 		if sx, sy := max(0, min(s.scrollX, mx)), max(0, min(s.scrollY, my)); sx != s.scrollX || sy != s.scrollY {
 			s.beginMove(e.c.rt.frame)
 			s.scrollTo(sx, sy)
+		}
+		if my <= 0.5 && s.overscrollMode != OverscrollNone && (s.over[1] != 0 || s.overRaw[1] != 0 || s.overV[1] != 0) {
+			s.over[1], s.overRaw[1], s.overV[1] = 0, 0, 0
+			e.c.rt.removeBouncing(s.id)
 		}
 		if e.snap != SnapNone || s.snap != nil {
 			// Where it rests, if it snaps (ScrollSnap).
@@ -156,6 +161,7 @@ func place(e *node, x, y float32) {
 		}
 		if t := e.track; t != nil {
 			t.MaxX, t.MaxY = float32(mx), float32(my)
+			t.OverY = s.contentOver()
 		}
 		if s.movedIn(e.c.rt.frame) {
 			// What was built read the old offset, as List's rows or the

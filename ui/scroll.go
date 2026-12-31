@@ -14,6 +14,9 @@ type ScrollState struct {
 	// MaxX and MaxY are as far as X and Y go, as the frame laid the content
 	// out: Y is MaxY at the end. The container sets them.
 	MaxX, MaxY float32
+	// OverY is the current vertical overscroll displacement in DIPs
+	// (negative past the top, positive past the bottom), set by the container.
+	OverY float32
 	// PaintOnly, when true, tells the scroll-only repaint fast path that
 	// this ScrollState is only read during Draw (not during build), so
 	// scrolling may repaint without rebuilding the view.
@@ -76,6 +79,38 @@ func (s *ScrollState) Scrolling() bool {
 		}
 	}
 	return false
+}
+
+// DriveScroll applies a scroll InputEvent directly to the container bound
+// to this ScrollState, using the container's native trackpad overscroll and
+// scroll physics. Useful when an outer scroll container intercepts nested
+// scroll routing via HandleInput.
+func (s *ScrollState) DriveScroll(ev InputEvent) bool {
+	if s == nil || s.state == nil {
+		return false
+	}
+	for _, b := range s.state.bindings {
+		if b.closed || b.window == nil || b.window.rt == nil {
+			continue
+		}
+		rt := b.window.rt
+		st := rt.states[b.id]
+		if st == nil {
+			continue
+		}
+		return rt.driveScrollState(st, ev)
+	}
+	return false
+}
+
+// Overscroll configures how a vertical scroll container behaves when a
+// trackpad gesture reaches or pushes past its vertical ends.
+func (e *node) Overscroll(mode OverscrollMode) *node {
+	e.overscrollMode = mode
+	if e.st != nil {
+		e.st.overscrollMode = mode
+	}
+	return e
 }
 
 // TrackScroll keeps the scrolling of a scroll container (Scroll,
@@ -202,6 +237,9 @@ func (e *node) adoptScroll() bool {
 	st.beginMove(e.c.rt.frame)
 	st.wheel = nil // the app takes over from the wheel
 	st.haltSnap()  // and from snapping
+	if st.overscrollMode != OverscrollNone && (st.over[1] != 0 || st.overRaw[1] != 0 || st.overV[1] != 0) {
+		e.c.rt.clearDesktopOverscroll(st)
+	}
 	if t.X != float32(st.scrollX) {
 		st.scrollX = float64(t.X)
 	}
@@ -419,6 +457,9 @@ func reveal(e *node, o ScrollIntoViewOptions) {
 			if sx != st.scrollX || sy != st.scrollY {
 				st.beginMove(frame)
 				st.wheel = nil // what comes into view takes over from the wheel
+				if st.overscrollMode != OverscrollNone && (st.over[1] != 0 || st.overRaw[1] != 0 || st.overV[1] != 0) {
+					rt.clearDesktopOverscroll(st)
+				}
 				if st.snap != nil {
 					// It lines up the place of what comes into view.
 					st.snap.revealed(e)

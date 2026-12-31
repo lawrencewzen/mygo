@@ -150,7 +150,7 @@ func (rt *engine) event(ev platform.SurfaceEvent) (taken bool) {
 		}
 	case platform.PointerScroll:
 		rt.pointerMove(x, y)
-		rt.scroll(float32(ev.DX), float32(ev.DY), Modifiers(ev.Mods), ev.Precise, ev.Momentum)
+		rt.scrollWithPhase(float32(ev.DX), float32(ev.DY), Modifiers(ev.Mods), ev.Precise, ev.Momentum, ScrollPhase(ev.ScrollPhase), ScrollPhase(ev.MomentumPhase))
 	case platform.PointerZoom:
 		rt.pointerMove(x, y)
 		rt.zoom(float32(ev.Scale), float32(ev.Rotation), Modifiers(ev.Mods))
@@ -196,6 +196,7 @@ func (rt *engine) event(ev platform.SurfaceEvent) (taken bool) {
 			x, y := p.local(rt.pointerX, rt.pointerY)
 			rt.endPress(p.input, x, y)
 		}
+		rt.releaseTrackpadTarget(true)
 		rt.focusChanged()
 	case platform.FileDragOver:
 		taken = rt.fileDrag(x, y)
@@ -491,7 +492,7 @@ func (rt *engine) hoverScrolled() {
 	}
 	moved := false
 	for _, id := range rt.hover {
-		if s := rt.states[id]; s != nil && (s.scrollX != s.laidX || s.scrollY != s.laidY) {
+		if s := rt.states[id]; s != nil && (s.scrollX != s.laidX || s.scrollY != s.laidY || s.contentOver() != s.laidOverY) {
 			moved = true
 			break
 		}
@@ -1019,7 +1020,20 @@ func (s *state) quietClick(mods Modifiers) {
 }
 
 func (rt *engine) scroll(dx, dy float32, mods Modifiers, precise, momentum bool) {
-	ev := InputEvent{Kind: InputScroll, DX: dx, DY: dy, Mods: mods, Precise: precise, Momentum: momentum}
+	rt.scrollWithPhase(dx, dy, mods, precise, momentum, ScrollPhaseNone, ScrollPhaseNone)
+}
+
+func (rt *engine) scrollWithPhase(dx, dy float32, mods Modifiers, precise, momentum bool, phase, momentumPhase ScrollPhase) {
+	ev := InputEvent{
+		Kind:          InputScroll,
+		DX:            dx,
+		DY:            dy,
+		Mods:          mods,
+		Precise:       precise,
+		Momentum:      momentum,
+		ScrollPhase:   phase,
+		MomentumPhase: momentumPhase,
+	}
 	rt.observePointer(ev)
 	chain := rt.appendHitChain(rt.chain[:0], rt.pointerX, rt.pointerY)
 	rt.chain = chain[:0]
@@ -1034,6 +1048,17 @@ func (rt *engine) scroll(dx, dy float32, mods Modifiers, precise, momentum bool)
 			return
 		}
 	}
+	// If fingers lifted after pulling a container past its edge, release that
+	// container even if the pointer drifted outside it before lift-off.
+	if rt.trackpadTarget != 0 && (phase == ScrollPhaseEnded || phase == ScrollPhaseCancelled) {
+		if target := rt.states[rt.trackpadTarget]; target != nil {
+			if rt.scrollTrackpadVertical(target, 0, 0, phase, momentumPhase) {
+				return
+			}
+		} else {
+			rt.trackpadTarget = 0
+		}
+	}
 	// Shift turns the wheel sideways: down is toward the end, which is
 	// to the left right to left.
 	sideways := mods&Shift != 0 && dx == 0
@@ -1043,6 +1068,7 @@ func (rt *engine) scroll(dx, dy float32, mods Modifiers, precise, momentum bool)
 	// A wheel's notches glide, as browsers scroll them; a touchpad's
 	// small moves already follow the fingers.
 	glide := !precise && !rt.preferences().ReduceMotion
+	hasPhase := precise && (phase != ScrollPhaseNone || momentumPhase != ScrollPhaseNone)
 	for _, id := range chain {
 		s := rt.states[id]
 		if s == nil {
@@ -1051,6 +1077,12 @@ func (rt *engine) scroll(dx, dy float32, mods Modifiers, precise, momentum bool)
 		sx, sy := s.vector(rt.pointerX, rt.pointerY, dx, dy)
 		if sideways && s.rtl {
 			sx = -sx
+		}
+		if hasPhase && s.overscrollMode != OverscrollNone && s.flags&flagScrollY != 0 {
+			if rt.scrollTrackpadVertical(s, sx, sy, phase, momentumPhase) {
+				return
+			}
+			continue
 		}
 		if !precise {
 			// A notch goes to the next place of a container that snaps.
@@ -1084,6 +1116,38 @@ func (rt *engine) scroll(dx, dy float32, mods Modifiers, precise, momentum bool)
 			return
 		}
 	}
+}
+
+func (rt *engine) driveScrollState(s *state, ev InputEvent) bool {
+	if s == nil {
+		return false
+	}
+	dx, dy := ev.DX, ev.DY
+	sideways := ev.Mods&Shift != 0 && dx == 0
+	if sideways {
+		dx, dy = dy, 0
+	}
+	if sideways && s.rtl {
+		dx = -dx
+	}
+	if ev.Precise && (ev.ScrollPhase != ScrollPhaseNone || ev.MomentumPhase != ScrollPhaseNone) && s.overscrollMode != OverscrollNone && s.flags&flagScrollY != 0 {
+		return rt.scrollTrackpadVertical(s, dx, dy, ev.ScrollPhase, ev.MomentumPhase)
+	}
+	if !ev.Precise && !rt.preferences().ReduceMotion {
+		if wheelMoves(s, dx, dy) {
+			rt.wheelScroll(s, dx, dy)
+			return true
+		}
+		return false
+	}
+	s.wheel = nil
+	if scrollBy(s, dx, dy) {
+		s.barFade.Wake(rt.now())
+		rt.noteScrolled(s.id)
+		rt.askScrollFrame()
+		return true
+	}
+	return false
 }
 
 // zoom gives a pinch to the element under the pointer that handles its
@@ -2312,6 +2376,9 @@ func (rt *engine) scrollbarPress(chain []uint64, x, y float32) bool {
 		w, h := float64(s.w), float64(s.h)
 		s.wheel = nil
 		s.haltSnap()
+		if s.overscrollMode != OverscrollNone && (s.over[1] != 0 || s.overRaw[1] != 0 || s.overV[1] != 0) {
+			rt.clearDesktopOverscroll(s)
+		}
 		switch {
 		case g.vertical && g.vTrack.Contains(lx, ly):
 			switch {

@@ -1924,6 +1924,11 @@ func (s *ListState) remember(e *node, first, last int, atEnd bool, scroll float6
 		e.c.rt.animating = true
 	}
 	s.laidOut, s.wroteY, s.req, s.read = true, scroll, listRequest{}, false
+	if s.scrolled {
+		e.st.wheel = nil
+		e.st.haltSnap()
+		s.scrolled = false
+	}
 	s.first, s.last, s.atEnd = first, last, atEnd
 	s.reachEnd(e.c.rt, first, last, n)
 	s.following = atEnd

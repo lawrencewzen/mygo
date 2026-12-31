@@ -35,3 +35,25 @@ func (t *Tester) HostMove(x, y float32) {
 func (t *Tester) HostScroll(x, y, dx, dy float32) {
 	t.dispatchHostEvent(platform.SurfaceEvent{Kind: platform.PointerScroll, X: float64(x), Y: float64(y), DX: float64(dx), DY: float64(dy), Precise: true})
 }
+
+// HostScrollPhase sends a precise PointerScroll event with explicit trackpad
+// scroll and momentum phases without draining future bounce frames.
+func (t *Tester) HostScrollPhase(x, y, dx, dy float32, phase, momentumPhase ScrollPhase) {
+	t.rt.event(platform.SurfaceEvent{
+		Kind:          platform.PointerScroll,
+		X:             float64(x),
+		Y:             float64(y),
+		DX:            float64(dx),
+		DY:            float64(dy),
+		Precise:       true,
+		Momentum:      momentumPhase != ScrollPhaseNone,
+		ScrollPhase:   platform.ScrollPhase(phase),
+		MomentumPhase: platform.ScrollPhase(momentumPhase),
+	})
+	if t.asked() {
+		t.h.requested.Store(false)
+		t.runLater()
+		t.rt.surfaceFrame()
+		t.frameAt = t.now
+	}
+}

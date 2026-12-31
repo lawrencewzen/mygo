@@ -869,6 +869,8 @@ type state struct {
 	// them across and down (the sign says which end), how far the finger
 	// went, how fast it springs back, and until when its indicator shows.
 	over, overRaw, overV [2]float32
+	overscrollMode       OverscrollMode
+	tp                   trackpadScroll
 	barsUntil            time.Time
 	// refresh is the pull to refresh of the container (PullToRefresh).
 	refresh      *RefreshState
@@ -905,9 +907,11 @@ type state struct {
 	// startX and startY are the offset before frame moveFrame moved it.
 	moveFrame      uint64
 	startX, startY float64
-	// laidX and laidY are the offset the last frame laid the content out
-	// at, where the hits of what is inside are (hoverScrolled).
+	// laidX, laidY and laidOverY are the offset and vertical overscroll
+	// the last frame laid the content out at, where the hits of what is
+	// inside are (hoverScrolled).
 	laidX, laidY float64
+	laidOverY    float32
 	// list is the ListState that placed the rows of a List last.
 	list *ListState
 	// cx, cy, cw and ch are the element's content box, inside its

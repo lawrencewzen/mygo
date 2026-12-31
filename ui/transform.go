@@ -414,7 +414,7 @@ func (rt *engine) contains(s *state, r Rect, x, y float32) bool {
 // scrolled returns how far in the window the content of s moved since the
 // last frame laid it out, as its offset moved since: the other way.
 func (s *state) scrolled() (dx, dy float32) {
-	ox, oy := float32(s.scrollX-s.laidX), float32(s.scrollY-s.laidY)
+	ox, oy := float32(s.scrollX-s.laidX), float32(s.scrollY-s.laidY)+s.contentOver()-s.laidOverY
 	if ox == 0 && oy == 0 {
 		return 0, 0
 	}
