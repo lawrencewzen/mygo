@@ -328,3 +328,96 @@ func TestRevealLongTokenDebtDoesNotStall(t *testing.T) {
 		t.Fatalf("long URL token caused excessive stall of %d frames (%v)", maxStallFrames, time.Duration(maxStallFrames)*16*time.Millisecond)
 	}
 }
+
+// TestRevealEditRemapEdgeCases covers PR review regressions:
+//  1. Pre-frontier link rewrite >512B behind shown does not roll shown backward.
+//  2. Duplicate earlier lines do not pull shown backward on localized edits.
+//  3. Unrelated document replacement (cp == 0 or non-matching link) is not
+//     misclassified as a localized streaming edit.
+//  4. Slow chunks (>revealMaxGapSample) on a long doc do not scale rate by total target length.
+func TestRevealEditRemapEdgeCases(t *testing.T) {
+	t.Run("far_pre_frontier_link_rewrite_preserves_shown", func(t *testing.T) {
+		body := strings.Repeat("repeated prose line for spacing.\n", 22) // >700B
+		prevSrc := "See a/main.go and " + body + "unique tail marker end."
+		rewritten := "See [main.go](selun-file:a/main.go?scope=workspace) and " + body + "unique tail marker end."
+		src := rewritten + " brand new streaming suffix words."
+		mapped, cp, ok := remapStreamingEdit(prevSrc, len(prevSrc), src)
+		if !ok {
+			t.Fatal("expected far pre-frontier link rewrite to remap")
+		}
+		if cp != 4 {
+			t.Fatalf("cp = %d, want 4", cp)
+		}
+		if mapped != len(rewritten) {
+			t.Fatalf("mapped = %d, want %d (must not roll back to afterLink)", mapped, len(rewritten))
+		}
+	})
+
+	t.Run("duplicate_lines_anchor_picks_nearest_to_prevShown", func(t *testing.T) {
+		dup := "| a | b | c |\n| --- | --- | --- |\n"
+		prevSrc := "Head a/x.go\n" + dup + "middle section\n" + dup
+		rewritten := "Head [x.go](selun-file:a/x.go)\n" + dup + "middle section\n" + dup
+		src := rewritten + "more rows"
+		mapped, _, ok := remapStreamingEdit(prevSrc, len(prevSrc), src)
+		if !ok {
+			t.Fatal("expected duplicate-line rewrite to remap")
+		}
+		if mapped != len(rewritten) {
+			t.Fatalf("mapped = %d, want %d (pulled back to earlier duplicate)", mapped, len(rewritten))
+		}
+	})
+
+	t.Run("unrelated_document_replacement_returns_false", func(t *testing.T) {
+		// Case A: cp == 0 with coincidentally shared short CJK suffix.
+		prev := "这是旧文档的内容，好的"
+		next := "全新不同的回复开始，好的，后面还有很多新文字"
+		if mapped, _, ok := remapStreamingEdit(prev, len(prev), next); ok {
+			t.Fatalf("zero-prefix document replacement misclassified as edit: mapped=%d", mapped)
+		}
+
+		// Case B: shared heading prefix, but completely new body starting with a link.
+		prev2 := "# Summary\n\n" + strings.Repeat("old body text line\n", 10)
+		next2 := "# Summary\n\n[NewDoc](https://example.com) completely different text here"
+		if mapped, _, ok := remapStreamingEdit(prev2, len(prev2), next2); ok {
+			t.Fatalf("shared-prefix document replacement misclassified as link rewrite: mapped=%d", mapped)
+		}
+	})
+
+	t.Run("slow_chunk_after_long_pause_does_not_dump_by_total_length", func(t *testing.T) {
+		text := strings.Repeat("initial long document prose words here. ", 45) // 1800B
+		var st *viewState
+		opts := &Options{
+			Reveal: &Reveal{
+				Unit:    ByWord,
+				CatchUp: 250 * time.Millisecond,
+				Fade:    145 * time.Millisecond,
+			},
+		}
+		tt := ui.NewTester(func(c *ui.Context) {
+			el := Stream(c, text, opts)
+			st = *ui.Local(el, stateKey{}, newState)
+		}, 600, 400)
+
+		// Finish revealing the initial 1800B document.
+		for range 80 {
+			tt.Advance(16 * time.Millisecond)
+			if st.reveal.shown >= len(text) {
+				break
+			}
+		}
+		if st.reveal.shown != len(text) {
+			t.Fatalf("initial text did not finish: %d/%d", st.reveal.shown, len(text))
+		}
+		// Pause longer than revealMaxGapSample so ewmaRate stays 0.
+		tt.Advance(2 * time.Second)
+		baseLen := len(text)
+		chunk := "This sixty byte slow chunk should pace smoothly across frames."
+		text += chunk
+		tt.Frame()
+
+		firstFrameDelta := st.reveal.shown - baseLen
+		if firstFrameDelta >= len(chunk) {
+			t.Fatalf("slow chunk after long pause dumped in single frame: %d/%d bytes (ewmaRate=%.1f)", firstFrameDelta, len(chunk), st.reveal.ewmaRate)
+		}
+	})
+}
