@@ -1096,10 +1096,15 @@ func (rt *engine) scrollWithPhase(dx, dy float32, mods Modifiers, precise, momen
 			sx = -sx
 		}
 		if hasPhase && s.overscrollMode != OverscrollNone && s.flags&flagScrollY != 0 {
-			if rt.scrollTrackpadVertical(s, sx, sy, phase, momentumPhase) {
-				return
+			if s.canDesktopOverscroll() && !rt.preferences().ReduceMotion {
+				if rt.scrollTrackpadVertical(s, sx, sy, phase, momentumPhase) {
+					return
+				}
+				continue
 			}
-			continue
+			if s.over[1] != 0 || s.overRaw[1] != 0 || s.overV[1] != 0 {
+				rt.clearDesktopOverscroll(s)
+			}
 		}
 		if !precise {
 			// A notch goes to the next place of a container that snaps.
@@ -1148,7 +1153,12 @@ func (rt *engine) driveScrollState(s *state, ev InputEvent) bool {
 		dx = -dx
 	}
 	if ev.Precise && (ev.ScrollPhase != ScrollPhaseNone || ev.MomentumPhase != ScrollPhaseNone) && s.overscrollMode != OverscrollNone && s.flags&flagScrollY != 0 {
-		return rt.scrollTrackpadVertical(s, dx, dy, ev.ScrollPhase, ev.MomentumPhase)
+		if s.canDesktopOverscroll() && !rt.preferences().ReduceMotion {
+			return rt.scrollTrackpadVertical(s, dx, dy, ev.ScrollPhase, ev.MomentumPhase)
+		}
+		if s.over[1] != 0 || s.overRaw[1] != 0 || s.overV[1] != 0 {
+			rt.clearDesktopOverscroll(s)
+		}
 	}
 	if !ev.Precise && !rt.preferences().ReduceMotion {
 		if wheelMoves(s, dx, dy) {
@@ -1220,6 +1230,9 @@ func scrollBy(s *state, dx, dy float32) bool {
 	}
 	if x == s.scrollX && y == s.scrollY {
 		return false
+	}
+	if y != s.scrollY && s.overscrollMode != OverscrollNone && (s.over[1] != 0 || s.overRaw[1] != 0 || s.overV[1] != 0) && s.rt != nil {
+		s.rt.stopDesktopBounce(s)
 	}
 	if s.track != nil {
 		s.track.glide = nil // the user takes over from ScrollTo

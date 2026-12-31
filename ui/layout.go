@@ -151,9 +151,8 @@ func place(e *node, x, y float32) {
 			s.beginMove(e.c.rt.frame)
 			s.scrollTo(sx, sy)
 		}
-		if my <= 0.5 && s.overscrollMode != OverscrollNone && (s.over[1] != 0 || s.overRaw[1] != 0 || s.overV[1] != 0) {
-			s.over[1], s.overRaw[1], s.overV[1] = 0, 0, 0
-			e.c.rt.removeBouncing(s.id)
+		if my <= 0.5 && s.overscrollMode != OverscrollNone && (s.over[1] != 0 || s.overRaw[1] != 0 || s.overV[1] != 0 || s.tp.active || e.c.rt.trackpadTarget == s.id) {
+			e.c.rt.clearDesktopOverscroll(s)
 		}
 		if e.snap != SnapNone || s.snap != nil {
 			// Where it rests, if it snaps (ScrollSnap).

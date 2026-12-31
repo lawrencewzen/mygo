@@ -70,6 +70,9 @@ func (rt *engine) wheelScroll(s *state, dx, dy float32) {
 	if s.track != nil {
 		s.track.glide = nil // the user takes over from ScrollTo
 	}
+	if s.overscrollMode != OverscrollNone && (s.over[1] != 0 || s.overRaw[1] != 0 || s.overV[1] != 0) {
+		rt.clearDesktopOverscroll(s)
+	}
 	if l := s.list; l != nil {
 		l.scrolled = false // and from the list's
 	}
@@ -174,6 +177,9 @@ func (rt *engine) glideScroll(s *state, x, y float64, a Animation, now time.Time
 	}
 	if s.track != nil {
 		s.track.glide = nil // it takes over from ScrollTo
+	}
+	if s.overscrollMode != OverscrollNone && (s.over[1] != 0 || s.overRaw[1] != 0 || s.overV[1] != 0) {
+		rt.clearDesktopOverscroll(s)
 	}
 	if l := s.list; l != nil {
 		l.scrolled = false // and from the list's

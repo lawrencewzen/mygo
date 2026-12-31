@@ -105,6 +105,29 @@ func (rt *engine) removeBouncing(id uint64) {
 	}
 }
 
+// stopDesktopBounce zeroes active vertical overscroll and removes s from
+// rt.bouncing without resetting in-progress trackpad gesture tracking.
+func (rt *engine) stopDesktopBounce(s *state) {
+	if s == nil {
+		return
+	}
+	had := s.over[1] != 0 || s.overRaw[1] != 0 || s.overV[1] != 0
+	s.over[1] = 0
+	s.overRaw[1] = 0
+	s.overV[1] = 0
+	if s.track != nil {
+		s.track.OverY = 0
+	}
+	rt.removeBouncing(s.id)
+	if had {
+		rt.dirtyRetainedLayer(s.id)
+		if !rt.inFrame {
+			rt.noteScrolled(s.id)
+			rt.askScrollFrame()
+		}
+	}
+}
+
 func (rt *engine) clearDesktopOverscroll(s *state) {
 	if s == nil {
 		return
@@ -124,8 +147,11 @@ func (rt *engine) clearDesktopOverscroll(s *state) {
 		rt.trackpadTarget = 0
 	}
 	if had {
-		rt.noteScrolled(s.id)
-		rt.askScrollFrame()
+		rt.dirtyRetainedLayer(s.id)
+		if !rt.inFrame {
+			rt.noteScrolled(s.id)
+			rt.askScrollFrame()
+		}
 	}
 }
 
@@ -152,9 +178,24 @@ func (rt *engine) startDesktopBounce(s *state, vy, maxImpactPx float32) {
 		s.setDesktopOver(0)
 		s.overV[1] = 0
 		rt.removeBouncing(s.id)
-		rt.noteScrolled(s.id)
-		rt.askScrollFrame()
+		rt.dirtyRetainedLayer(s.id)
+		if !rt.inFrame {
+			rt.noteScrolled(s.id)
+			rt.askScrollFrame()
+		}
 		return
+	}
+	// Never let a return-direction velocity exceed w*|x0|, which would cause
+	// a critically damped spring to cross zero into the opposite edge.
+	if s.over[1] != 0 && vy*s.over[1] < 0 {
+		maxReturnV := desktopOverscrollOmega * abs32(s.over[1])
+		if abs32(vy) > maxReturnV {
+			if vy < 0 {
+				vy = -maxReturnV
+			} else {
+				vy = maxReturnV
+			}
+		}
 	}
 	capV := maxImpactPx * desktopOverscrollOmega * float32(math.E)
 	s.overV[1] = max(-capV, min(vy, capV))
@@ -175,8 +216,25 @@ func (rt *engine) startDesktopBounce(s *state, vy, maxImpactPx float32) {
 	if !found {
 		rt.bouncing = append(rt.bouncing, s.id)
 	}
-	rt.noteScrolled(s.id)
-	rt.askScrollFrame()
+	if !rt.inFrame {
+		rt.noteScrolled(s.id)
+		rt.askScrollFrame()
+	}
+}
+
+func releaseBounceVel(s *state, now time.Time, canceled, wasActive bool) float32 {
+	if canceled || !wasActive || s.tp.lastAt.IsZero() || now.Sub(s.tp.lastAt) >= 50*time.Millisecond {
+		return 0
+	}
+	// Fast fling arriving at the edge right as fingers lift (must be moving outward).
+	if abs32(s.over[1]) < 6 && s.tp.gestureMoved && s.tp.velY*s.over[1] > 0 && abs32(s.tp.velY) >= desktopEdgeMinImpactVel {
+		return s.tp.velY * 0.65
+	}
+	vy := s.tp.velY * desktopBandSlope(s.overRaw[1])
+	if vy*s.over[1] > 0 {
+		vy *= 0.35
+	}
+	return vy
 }
 
 // releaseTrackpadTarget springs back any container whose direct trackpad touch
@@ -194,23 +252,9 @@ func (rt *engine) releaseTrackpadTarget(canceled bool) {
 	wasActive := s.tp.active
 	s.tp.active = false
 	if s.overscrollMode == OverscrollBounce && (s.over[1] != 0 || s.overRaw[1] != 0) {
-		var vy float32
-		if !canceled && wasActive && rt.now().Sub(s.tp.lastAt) < 50*time.Millisecond {
-			if abs32(s.over[1]) < 6 && s.tp.gestureMoved && abs32(s.tp.velY) >= desktopEdgeMinImpactVel {
-				vy = s.tp.velY * 0.65
-			} else {
-				vy = s.tp.velY * desktopBandSlope(s.overRaw[1])
-				if vy*s.over[1] > 0 {
-					vy *= 0.35
-				}
-			}
-		}
+		vy := releaseBounceVel(s, rt.now(), canceled, wasActive)
 		s.tp.impactFired = true
-		if s.over[1] > 0 {
-			s.tp.impactDir = 1
-		} else {
-			s.tp.impactDir = -1
-		}
+		s.tp.impactDir = signInt8(s.over[1])
 		rt.startDesktopBounce(s, vy, desktopBounceImpactMaxPx)
 	}
 }
@@ -257,9 +301,9 @@ func (rt *engine) scrollTrackpadVertical(s *state, dx, dy float32, phase, moment
 	if s == nil || s.overscrollMode == OverscrollNone || s.flags&flagScrollY == 0 {
 		return false
 	}
-	// Content fits within the viewport: strictly disallow overscroll and rebound.
-	if !s.canDesktopOverscroll() {
-		if s.over[1] != 0 || s.overRaw[1] != 0 {
+	// Content fits within viewport or ReduceMotion is enabled: no overscroll.
+	if !s.canDesktopOverscroll() || rt.preferences().ReduceMotion {
+		if s.over[1] != 0 || s.overRaw[1] != 0 || s.overV[1] != 0 {
 			rt.clearDesktopOverscroll(s)
 		}
 		return false
@@ -276,15 +320,15 @@ func (rt *engine) scrollTrackpadVertical(s *state, dx, dy float32, phase, moment
 	// 1. Direct finger touch phases (NSEvent.phase)
 	switch phase {
 	case ScrollPhaseMayBegin:
-		if rt.trackpadTarget != 0 && rt.trackpadTarget != s.id {
-			rt.releaseTrackpadTarget(false)
-		}
 		s.tp.gestureMoved = false
 		s.tp.impactFired = false
 		s.tp.impactDir = 0
 		s.tp.velY = 0
 		s.tp.lastAt = time.Time{}
 		if s.overscrollMode == OverscrollBounce && s.over[1] != 0 {
+			if rt.trackpadTarget != 0 && rt.trackpadTarget != s.id {
+				rt.releaseTrackpadTarget(false)
+			}
 			s.tp.active = true
 			rt.trackpadTarget = s.id
 			rt.catchDesktopBounce(s)
@@ -295,37 +339,36 @@ func (rt *engine) scrollTrackpadVertical(s *state, dx, dy float32, phase, moment
 		return movedX
 
 	case ScrollPhaseBegan, ScrollPhaseChanged:
-		s.wheel = nil
-		if s.track != nil {
-			s.track.glide = nil
-		}
-		if phase == ScrollPhaseBegan || !s.tp.active {
-			if rt.trackpadTarget != 0 && rt.trackpadTarget != s.id {
-				rt.releaseTrackpadTarget(false)
-			}
-			s.tp.active = true
-			rt.trackpadTarget = s.id
-			s.tp.gestureMoved = false
-			s.tp.impactFired = false
-			s.tp.impactDir = 0
-			s.tp.velY = 0
-			s.tp.lastAt = time.Time{}
-			if s.overscrollMode == OverscrollBounce && s.over[1] != 0 {
-				rt.catchDesktopBounce(s)
-			}
-		}
-		s.updateTrackpadVel(dy, now)
-		if dy == 0 {
-			if movedX {
-				s.barFade.Wake(now)
-				rt.noteScrolled(s.id)
-				rt.askScrollFrame()
-				return true
-			}
-			return s.over[1] != 0
-		}
-
 		if s.overscrollMode == OverscrollBounce {
+			s.wheel = nil
+			if s.track != nil {
+				s.track.glide = nil
+			}
+			if phase == ScrollPhaseBegan || !s.tp.active {
+				if rt.trackpadTarget != 0 && rt.trackpadTarget != s.id {
+					rt.releaseTrackpadTarget(false)
+				}
+				s.tp.active = true
+				rt.trackpadTarget = s.id
+				s.tp.gestureMoved = false
+				s.tp.impactFired = false
+				s.tp.impactDir = 0
+				s.tp.velY = 0
+				s.tp.lastAt = time.Time{}
+				if s.over[1] != 0 {
+					rt.catchDesktopBounce(s)
+				}
+			}
+			s.updateTrackpadVel(dy, now)
+			if dy == 0 {
+				if movedX {
+					s.barFade.Wake(now)
+					rt.noteScrolled(s.id)
+					rt.askScrollFrame()
+					return true
+				}
+				return s.over[1] != 0
+			}
 			// Unwind existing overscroll first before scrolling content.
 			if s.overRaw[1] != 0 {
 				n := s.overRaw[1] + dy
@@ -367,16 +410,44 @@ func (rt *engine) scrollTrackpadVertical(s *state, dx, dy float32, phase, moment
 			return false
 		}
 
-		// OverscrollEdge: manual finger drag never over-pulls past edges.
+		// OverscrollEdge: manual finger drag never over-pulls past edges and
+		// never steals rt.trackpadTarget from an outer OverscrollBounce container.
+		if phase == ScrollPhaseBegan {
+			s.tp.active = false
+			s.tp.gestureMoved = false
+			s.tp.impactFired = false
+			s.tp.impactDir = 0
+			s.tp.velY = 0
+			s.tp.lastAt = time.Time{}
+		}
+		if dy == 0 {
+			if movedX {
+				s.barFade.Wake(now)
+				rt.noteScrolled(s.id)
+				rt.askScrollFrame()
+				return true
+			}
+			return false
+		}
 		if s.over[1] != 0 && dy*s.over[1] < 0 {
-			rt.clearDesktopOverscroll(s)
+			rt.stopDesktopBounce(s)
 		} else if s.over[1] != 0 && dy*s.over[1] > 0 {
 			return true
 		}
 		y0 := s.scrollY
 		movedY := scrollBy(s, 0, dy)
 		if abs32(float32(s.scrollY-y0)) > 1e-3 {
+			s.wheel = nil
+			if s.track != nil {
+				s.track.glide = nil
+			}
+			if !s.tp.active {
+				s.tp.active = true
+				s.tp.lastAt = time.Time{}
+				s.tp.velY = 0
+			}
 			s.tp.gestureMoved = true
+			s.updateTrackpadVel(dy, now)
 		}
 		if movedY || movedX {
 			s.barFade.Wake(now)
@@ -399,17 +470,7 @@ func (rt *engine) scrollTrackpadVertical(s *state, dx, dy float32, phase, moment
 			rt.trackpadTarget = 0
 		}
 		if s.overscrollMode == OverscrollBounce && (s.over[1] != 0 || s.overRaw[1] != 0) {
-			var vy float32
-			if !canceled && wasActive && now.Sub(s.tp.lastAt) < 50*time.Millisecond {
-				if abs32(s.over[1]) < 6 && s.tp.gestureMoved && abs32(s.tp.velY) >= desktopEdgeMinImpactVel {
-					vy = s.tp.velY * 0.65
-				} else {
-					vy = s.tp.velY * desktopBandSlope(s.overRaw[1])
-					if vy*s.over[1] > 0 {
-						vy *= 0.35
-					}
-				}
-			}
+			vy := releaseBounceVel(s, now, canceled, wasActive)
 			s.tp.impactFired = true
 			s.tp.impactDir = signInt8(s.over[1])
 			rt.startDesktopBounce(s, vy, desktopBounceImpactMaxPx)
@@ -431,7 +492,6 @@ func (rt *engine) scrollTrackpadVertical(s *state, dx, dy float32, phase, moment
 		if s.track != nil {
 			s.track.glide = nil
 		}
-		s.updateTrackpadVel(dy, now)
 		if s.tp.impactFired && dy*float32(s.tp.impactDir) > 0 {
 			return true
 		}
@@ -445,7 +505,7 @@ func (rt *engine) scrollTrackpadVertical(s *state, dx, dy float32, phase, moment
 			return false
 		}
 		if s.over[1] != 0 && dy*s.over[1] < 0 {
-			rt.clearDesktopOverscroll(s)
+			rt.stopDesktopBounce(s)
 		}
 		y0 := s.scrollY
 		movedY := scrollBy(s, 0, dy)
@@ -453,6 +513,9 @@ func (rt *engine) scrollTrackpadVertical(s *state, dx, dy float32, phase, moment
 		left := dy - went
 		if abs32(went) > 1e-3 {
 			s.tp.gestureMoved = true
+			s.updateTrackpadVel(dy, now)
+		} else if s.tp.gestureMoved {
+			s.updateTrackpadVel(dy, now)
 		}
 		if abs32(left) > 1e-3 {
 			if s.tp.gestureMoved && !s.tp.impactFired && s.canDesktopOverscroll() {
@@ -470,7 +533,7 @@ func (rt *engine) scrollTrackpadVertical(s *state, dx, dy float32, phase, moment
 					}
 					return true
 				}
-			} else {
+			} else if s.tp.gestureMoved {
 				s.tp.impactFired = true
 				s.tp.impactDir = signInt8(left)
 			}

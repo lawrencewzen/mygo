@@ -796,7 +796,7 @@ func (rt *engine) bounceStep(dt float32, fast bool) {
 			e := float32(math.Exp(float64(-w * dt)))
 			nx := (x + b*dt) * e
 			nv := (b - w*(x+b*dt)) * e
-			if abs32(nx) < 0.08 && abs32(nv) < 6 {
+			if (desktop && x != 0 && nx*x <= 0) || (abs32(nx) < 0.08 && abs32(nv) < 6) {
 				s.over[axis], s.overV[axis] = to, 0
 				continue
 			}
