@@ -1924,6 +1924,14 @@ func (s *ListState) remember(e *node, first, last int, atEnd bool, scroll float6
 		e.c.rt.animating = true
 	}
 	s.laidOut, s.wroteY, s.req, s.read = true, scroll, listRequest{}, false
+	if s.scrolled {
+		e.st.wheel = nil
+		e.st.haltSnap()
+		if e.st.overscrollMode != OverscrollNone && (e.st.over[1] != 0 || e.st.overRaw[1] != 0 || e.st.overV[1] != 0) {
+			e.c.rt.clearDesktopOverscroll(e.st)
+		}
+		s.scrolled = false
+	}
 	s.first, s.last, s.atEnd = first, last, atEnd
 	s.reachEnd(e.c.rt, first, last, n)
 	s.following = atEnd

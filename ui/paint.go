@@ -1868,6 +1868,18 @@ func (p *Painter) scrollbars(e *node) {
 	g := scrollBars(Rect{e.x, e.y, st.w, st.h}, st.barInset, float32(w), float32(h), float32(x), float32(y), st.flags, style, st.rtl)
 	g.vertical = g.vertical && st.barFlags&flagScrollY != 0
 	g.horizontal = g.horizontal && st.barFlags&flagScrollX != 0
+	overY := st.contentOver()
+	if g.vertical && overY != 0 && !dragging {
+		inset := style.inset()
+		minH := min(g.v.H, float32(12))
+		compress := min(max(g.v.H-minH, 0), abs32(overY)*0.45)
+		g.v.H = max(minH, g.v.H-compress)
+		if overY < 0 {
+			g.v.Y = g.vTrack.Y + inset
+		} else {
+			g.v.Y = g.vTrack.Y + g.vTrack.H - inset - g.v.H
+		}
+	}
 	var overV, overH bool
 	fade := float32(1)
 	if style.ScrollOnly && !keep {
@@ -1884,7 +1896,7 @@ func (p *Painter) scrollbars(e *node) {
 			overV = g.vertical && g.vTrack.Contains(lx, ly)
 			overH = g.horizontal && g.hTrack.Contains(lx, ly)
 		}
-		keepAlive := dragging || overV || overH
+		keepAlive := dragging || overV || overH || overY != 0
 		if dragging {
 			st.barFade.Snap()
 		}

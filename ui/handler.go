@@ -69,6 +69,18 @@ const (
 	InputZoom
 )
 
+// ScrollPhase is the stage of a trackpad scroll or momentum gesture.
+type ScrollPhase uint8
+
+const (
+	ScrollPhaseNone ScrollPhase = iota
+	ScrollPhaseMayBegin
+	ScrollPhaseBegan
+	ScrollPhaseChanged
+	ScrollPhaseEnded
+	ScrollPhaseCancelled
+)
+
 // InputEvent is input an element takes as it comes (HandleInput).
 type InputEvent struct {
 	Kind InputKind
@@ -117,9 +129,11 @@ type InputEvent struct {
 	Pressure float32
 	// DX and DY are what InputScroll scrolls by, in local axes; positive DY moves the view
 	// down the content.
-	DX, DY   float32
-	Precise  bool
-	Momentum bool
+	DX, DY        float32
+	Precise       bool
+	Momentum      bool
+	ScrollPhase   ScrollPhase
+	MomentumPhase ScrollPhase
 	// Scale is what InputZoom zooms by, and Rotation the radians clockwise
 	// two fingers turned, on touch screens.
 	Scale, Rotation float32

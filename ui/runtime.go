@@ -575,7 +575,9 @@ type engine struct {
 	// focused editor its text starts at.
 	// bouncing lists the containers springing back from past their ends, and
 	// bounceAt is when they last moved; barsFadeAt until when indicators show.
-	bouncing []uint64
+	bouncing       []uint64
+	bouncesStepped bool
+	trackpadTarget uint64
 	// lastPointerTouch says the last pointer event was a finger's.
 	lastPointerTouch bool
 	dev              *devState
@@ -819,6 +821,10 @@ func (rt *engine) runFrame() {
 	}
 	rt.wheelsGlided = false
 	rt.scrolledIDs = rt.scrolledIDs[:0]
+	if !rt.bouncesStepped {
+		rt.stepBounces(now, false)
+	}
+	rt.bouncesStepped = false
 	if touchFrame != nil {
 		touchFrame(rt, now)
 	}
@@ -1091,14 +1097,14 @@ func (rt *engine) hasRevealWheel() bool {
 
 func (rt *engine) next() {
 	rt.redraw, rt.repaintDue, rt.held = false, time.Time{}, false
-	moving := rt.animating || len(rt.wheeling) > 0 || rt.repainting || !rt.repaintAt.IsZero()
+	moving := rt.animating || len(rt.wheeling) > 0 || len(rt.bouncing) > 0 || rt.repainting || !rt.repaintAt.IsZero()
 	switch {
 	case moving && rt.host.occluded():
 		rt.held = true
 	case rt.animating:
 		rt.pace(0)
 		rt.askBuild()
-	case len(rt.wheeling) > 0:
+	case len(rt.wheeling) > 0 || len(rt.bouncing) > 0:
 		rt.pace(0)
 		rt.scheduleScrollFrame()
 	case rt.repainting:
@@ -1200,7 +1206,7 @@ func (rt *engine) surfaceFrame() {
 	}
 	if w, h, scale := rt.size(); rt.scrollOnly && !rt.buildAsked && !rt.inFrame && !rt.insp.open &&
 		!rt.selection.dragging &&
-		rt.drag == nil && rt.pressed == nil && len(rt.bouncing) == 0 && len(rt.snapping) == 0 && !rt.access &&
+		rt.drag == nil && rt.pressed == nil && len(rt.snapping) == 0 && !rt.access &&
 		rt.c.root != nil && rt.painted == [3]float32{w, h, scale} && rt.text.Generation() == rt.gen &&
 		len(rt.exits) == 0 && len(rt.revealIDs) == 0 && rt.incoming == nil && !rt.closing {
 		rt.scrollOnly = false
@@ -1211,7 +1217,7 @@ func (rt *engine) surfaceFrame() {
 	rt.scrollOnly = false
 	if w, h, scale := rt.size(); (rt.redraw || rt.lookDue) && !rt.inFrame && rt.c.root != nil &&
 		rt.painted == [3]float32{w, h, scale} && rt.text.Generation() == rt.gen &&
-		len(rt.scrolledIDs) == 0 && len(rt.wheeling) == 0 && !rt.wheelsGlided {
+		len(rt.scrolledIDs) == 0 && len(rt.wheeling) == 0 && !rt.wheelsGlided && len(rt.bouncing) == 0 && !rt.bouncesStepped {
 		rt.repaintFrame(w, h, scale)
 		return
 	}
@@ -1319,6 +1325,7 @@ type scrollPlan struct {
 	ls                *ListState
 	e                 *node
 	newY              float64
+	newOverY          float32
 	dy                float32
 	vpTop, vpBot      float32
 	newFirst, newLast int
@@ -1349,6 +1356,20 @@ func (rt *engine) tryScrollRepaint(w, h, scale float32) bool {
 		rt.glideWheels(now)
 		rt.wheelsGlided = true
 	}
+	if len(rt.bouncing) > 0 {
+		for _, id := range rt.bouncing {
+			s := rt.states[id]
+			if s == nil || s.list == nil || s.overscrollMode == OverscrollNone || overscrollKind != overscrollNone || s.over[0] != 0 || s.refresh != nil {
+				rt.frameAt = now
+				return false
+			}
+		}
+		if now.Before(rt.bounceAt) {
+			now = rt.now()
+		}
+		rt.stepBounces(now, true)
+		rt.bouncesStepped = true
+	}
 	rt.frameAt = now
 	var plansBuf [4]scrollPlan
 	plans := plansBuf[:0]
@@ -1362,7 +1383,7 @@ func (rt *engine) tryScrollRepaint(w, h, scale float32) bool {
 			ls.read || ls.followLag.moving || ls.followLag.pending || ls.MoveAnimation != nil ||
 			ls.Header != nil || ls.req.set || ls.scrolled || s.snap != nil ||
 			(s.track != nil && (!s.track.PaintOnly || s.track.glide != nil)) || ls.hasBlocker ||
-			s.scrollX != s.laidX || ls.hitEnd < ls.hitStart {
+			s.scrollX != s.laidX || s.contentOverX() != 0 || ls.hitEnd < ls.hitStart {
 			return false
 		}
 		e := ls.frame.e
@@ -1382,7 +1403,8 @@ func (rt *engine) tryScrollRepaint(w, h, scale float32) bool {
 		}
 		topMax := max(0, s.contentH-float64(s.h))
 		newY := max(0, min(s.scrollY, topMax))
-		dy := float32(newY - s.laidY)
+		newOverY := s.contentOver()
+		dy := float32(newY-s.laidY) + (newOverY - s.laidOverY)
 		if dy == 0 {
 			continue
 		}
@@ -1416,7 +1438,8 @@ func (rt *engine) tryScrollRepaint(w, h, scale float32) bool {
 				lastCov, lastCovRow = ch, ri.row
 				prevRow = ri.row
 			}
-			if cy+ch.h > vpTop && cy < vpBot {
+			logicalY := cy + newOverY
+			if logicalY+ch.h > vpTop && logicalY < vpBot {
 				if firstVis == nil {
 					firstVis = ch
 					newFirst = ri.row
@@ -1438,7 +1461,7 @@ func (rt *engine) tryScrollRepaint(w, h, scale float32) bool {
 			return false
 		}
 		plans = append(plans, scrollPlan{
-			s: s, ls: ls, e: e, newY: newY, dy: dy,
+			s: s, ls: ls, e: e, newY: newY, newOverY: newOverY, dy: dy,
 			vpTop: vpTop, vpBot: vpBot,
 			newFirst: newFirst, newLast: newLast,
 			firstVis: firstVis, lastVis: lastVis, topMax: topMax,
@@ -1446,6 +1469,7 @@ func (rt *engine) tryScrollRepaint(w, h, scale float32) bool {
 	}
 	if len(plans) == 0 {
 		rt.wheelsGlided = false
+		rt.bouncesStepped = false
 		rt.scrolledIDs = rt.scrolledIDs[:0]
 		if rt.redraw || rt.lookDue || rt.repainting {
 			rt.repaintFrame(w, h, scale)
@@ -1477,18 +1501,20 @@ func (rt *engine) tryScrollRepaint(w, h, scale float32) bool {
 		s.scrollTo(s.scrollX, pl.newY)
 		if s.track != nil {
 			s.track.MaxY = float32(max(0, e.contentH-float64(e.h)))
+			s.track.OverY = pl.newOverY
 		}
 		s.laidY = pl.newY
+		s.laidOverY = pl.newOverY
 		ls.wroteY = pl.newY
 		ls.first, ls.last = pl.newFirst, pl.newLast
 		ls.anchor = max(0, pl.newFirst)
-		ls.inset = float64(pl.vpTop) - float64(pl.firstVis.y-pl.dy)
+		ls.inset = float64(pl.vpTop) - float64(pl.firstVis.y-pl.dy+pl.newOverY)
 		if ls.Key != nil && !ls.KeepOffset {
 			ls.anchorKey = ls.Key(ls.anchor)
 		} else {
 			ls.anchorKey = nil
 		}
-		ls.atEnd = pl.newLast == ls.frame.n-1 && pl.lastVis.y+pl.lastVis.h-pl.dy <= pl.vpBot+0.5
+		ls.atEnd = pl.newLast == ls.frame.n-1 && pl.lastVis.y+pl.lastVis.h-pl.dy+pl.newOverY <= pl.vpBot+0.5
 		ls.following = pl.topMax > 0 && pl.newY >= pl.topMax-0.5
 
 		listClipR, _ := e.clipRect()
@@ -1506,6 +1532,7 @@ func (rt *engine) tryScrollRepaint(w, h, scale float32) bool {
 		}
 	}
 	rt.wheelsGlided = false
+	rt.bouncesStepped = false
 	rt.scrolledIDs = rt.scrolledIDs[:0]
 	if updateHover {
 		oldHover := rt.hover
@@ -1751,6 +1778,10 @@ func (rt *engine) pruneOne(id uint64, s *state) {
 		if rt.scrollDrag.st == s {
 			rt.scrollDrag.st = nil
 		}
+		if rt.trackpadTarget == id {
+			rt.trackpadTarget = 0
+		}
+		rt.removeBouncing(id)
 		if rt.pressEnded == s {
 			rt.pressEnded = nil
 		}
@@ -2109,6 +2140,7 @@ func (rt *engine) commitElement(e *node, clip Rect, hidden bool) {
 	}
 	s.world = e.world
 	s.laidX, s.laidY = s.scrollX, s.scrollY
+	s.laidOverY = s.contentOver()
 	s.clips = e.flags&(flagClipX|flagClipY|flagScrollX|flagScrollY) != 0
 	if s.clips {
 		s.clipRect, s.clipRadii = e.clipRect()

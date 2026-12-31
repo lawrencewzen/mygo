@@ -6914,6 +6914,18 @@ func (_handle Element) OverlayShortcut(mods Modifiers, key Key) bool {
 	return _node.OverlayShortcut(mods, key)
 }
 
+// Overscroll configures how a vertical scroll container behaves when a
+// trackpad gesture reaches or pushes past its vertical ends.
+func (_handle Element) Overscroll(mode OverscrollMode) Element {
+	_node := _handle.node()
+	if _node == nil {
+		return Element{}
+	}
+	_ctx := _node.c
+	_ = _ctx
+	return wrapElement(_node.Overscroll(mode))
+}
+
 // Padding sets the space inside the element's edges, CSS style: all
 // sides, vertical and horizontal, or top, right, bottom and left.
 func (_handle Element) Padding(v ...float32) Element {

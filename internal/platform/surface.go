@@ -583,6 +583,20 @@ var EditCommands = map[string]bool{
 	"delete": true, "selectAll": true,
 }
 
+// ScrollPhase is the stage of a trackpad scroll or momentum gesture, as
+// macOS NSEventPhase reports it. ScrollPhaseNone marks devices or backends
+// without phase tracking (such as a notched mouse wheel).
+type ScrollPhase uint8
+
+const (
+	ScrollPhaseNone ScrollPhase = iota
+	ScrollPhaseMayBegin
+	ScrollPhaseBegan
+	ScrollPhaseChanged
+	ScrollPhaseEnded
+	ScrollPhaseCancelled
+)
+
 // SurfaceEvent is input on a Surface, or a change of it.
 type SurfaceEvent struct {
 	Kind SurfaceEventKind
@@ -594,9 +608,13 @@ type SurfaceEvent struct {
 	// DX and DY are scroll distances in DIPs; Precise marks touchpads and
 	// other devices that scroll by pixels rather than by lines. Momentum
 	// marks scrolling that continues after the fingers leave a touchpad.
-	DX, DY   float64
-	Precise  bool
-	Momentum bool
+	// ScrollPhase and MomentumPhase report the direct-touch and inertial
+	// gesture lifecycle where the backend provides it (macOS).
+	DX, DY        float64
+	Precise       bool
+	Momentum      bool
+	ScrollPhase   ScrollPhase
+	MomentumPhase ScrollPhase
 	// Scale is PointerZoom's, and Rotation the radians clockwise two fingers
 	// turned since the last, on touch screens.
 	Scale, Rotation float64
